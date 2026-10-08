@@ -2,6 +2,7 @@ package com.jamesdpeters.chestsplusplus.filter;
 
 import com.jamesdpeters.chestsplusplus.config.Settings;
 import com.jamesdpeters.chestsplusplus.core.BlockPos;
+import com.jamesdpeters.chestsplusplus.core.Holders;
 import com.jamesdpeters.chestsplusplus.display.DisplayLayout;
 import java.io.File;
 import java.util.ArrayList;
@@ -24,6 +25,8 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.ItemDisplay;
+import org.bukkit.event.inventory.InventoryType;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
@@ -58,6 +61,17 @@ public final class FilterService {
     public @Nullable CompiledFilter get(UUID world, int x, int y, int z) {
         Map<Long, CompiledFilter> filters = index.get(world);
         return filters == null ? null : filters.get(BlockPos.packed(x, y, z));
+    }
+
+    /**
+     * The filter of the hopper block that owns {@code inventory}, or null when filters are off. Hot path: one type check, one holder
+     * lookup, one hash lookup.
+     */
+    public @Nullable CompiledFilter forHopper(Inventory inventory) {
+        if (inventory.getType() != InventoryType.HOPPER || !settings.get().features().hopperFilters()) return null;
+        // Hopper blocks only (minecart hoppers have an entity holder).
+        if (!(Holders.of(inventory) instanceof Hopper hopper)) return null;
+        return get(hopper.getWorld().getUID(), hopper.getX(), hopper.getY(), hopper.getZ());
     }
 
     public @Nullable CompiledFilter get(Block block) {

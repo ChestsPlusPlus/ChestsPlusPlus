@@ -15,6 +15,7 @@ import com.jamesdpeters.chestsplusplus.display.DisplayService;
 import com.jamesdpeters.chestsplusplus.filter.FilterCodec;
 import com.jamesdpeters.chestsplusplus.filter.FilterListener;
 import com.jamesdpeters.chestsplusplus.filter.FilterService;
+import com.jamesdpeters.chestsplusplus.filter.FilterTransferListener;
 import com.jamesdpeters.chestsplusplus.filter.ItemGrouping;
 import com.jamesdpeters.chestsplusplus.integration.MetricsService;
 import com.jamesdpeters.chestsplusplus.integration.UpdateChecker;
@@ -205,7 +206,8 @@ public class ChestsPlusPlus extends JavaPlugin implements Listener {
                 new GolemBridge(services, services.get(ChestLinkService.class)),
                 services.get(MenuListener.class),
                 new AutoCraftListener(services, links, services.get(AutoCraftService.class)),
-                new FilterListener(services, services.get(FilterService.class), links, services.get(ChestLinkService.class)),
+                new FilterListener(services, services.get(FilterService.class), links),
+                new FilterTransferListener(services.get(FilterService.class)),
                 services.get(V2LocationRecovery.class),
                 services.get(V2WorldCleanup.class),
                 services.get(V2FilterMigration.class),
