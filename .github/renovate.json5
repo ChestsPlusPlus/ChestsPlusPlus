@@ -40,12 +40,6 @@
       dependencyDashboardApproval: true,
     },
     {
-      description: 'Tests run on the Paper version MockBukkit supports (26.2) until mockbukkit-v26.3 exists.',
-      matchPackageNames: ['io.papermc.paper:paper-api'],
-      matchCurrentValue: '/^26\\.2\\./',
-      allowedVersions: '/^26\\.2\\.build\\.\\d+-(beta|stable)$/',
-    },
-    {
       description: 'The v2 upgrade test bed stays on Paper 1.21.7.',
       matchPackageNames: ['io.papermc.paper:paper-api'],
       matchCurrentValue: '/^1\\.21\\./',
