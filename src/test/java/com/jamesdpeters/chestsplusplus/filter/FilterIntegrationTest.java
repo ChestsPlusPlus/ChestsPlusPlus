@@ -3,15 +3,12 @@ package com.jamesdpeters.chestsplusplus.filter;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.jamesdpeters.chestsplusplus.Permissions;
-import com.jamesdpeters.chestsplusplus.chestlink.ChestLinkService;
 import com.jamesdpeters.chestsplusplus.filter.HopperFilter.Match;
 import com.jamesdpeters.chestsplusplus.filter.HopperFilter.Mode;
-import com.jamesdpeters.chestsplusplus.link.LinkService;
 import com.jamesdpeters.chestsplusplus.link.SyntheticMoveEvent;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
 import com.jamesdpeters.chestsplusplus.model.GroupType;
 import com.jamesdpeters.chestsplusplus.testing.PluginTestBase;
-import com.jamesdpeters.chestsplusplus.testing.TileEntityWorld;
 import com.jamesdpeters.chestsplusplus.testing.WallSigns;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -21,7 +18,6 @@ import java.util.function.Predicate;
 import net.kyori.adventure.text.Component;
 import org.bukkit.ExplosionResult;
 import org.bukkit.Material;
-import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
@@ -46,8 +42,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockbukkit.mockbukkit.MockBukkit;
-import org.mockbukkit.mockbukkit.ServerMock;
 import org.mockbukkit.mockbukkit.entity.PlayerMock;
 
 class FilterIntegrationTest extends PluginTestBase {
@@ -56,22 +52,10 @@ class FilterIntegrationTest extends PluginTestBase {
     private World world;
     private FilterService filters;
 
-    /** MockBukkit's 26.2 tag registry predates the 26.3 furnace extraction tag. */
-    @Override
-    protected ServerMock createServer() {
-        ServerMock mockServer = super.createServer();
-        mockServer.createMaterialTag(FilterListener.FURNACE_FUEL_BOTTOM_TAKEABLE, Tag.REGISTRY_ITEMS, Material.BUCKET, Material.WATER_BUCKET);
-        return mockServer;
-    }
-
     @BeforeEach
     void setUp() {
-        TileEntityWorld tileWorld = new TileEntityWorld();
-        tileWorld.setName("world");
-        server.addWorld(tileWorld);
-        world = tileWorld;
-        world.loadChunk(0, 0);
-        filters = plugin.services().get(FilterService.class);
+        world = tileWorld("world");
+        filters = features().filters();
     }
 
     private static HopperFilter filter(Material material, Mode mode, Match match) {
@@ -125,11 +109,11 @@ class FilterIntegrationTest extends PluginTestBase {
         filters.write(hopper, stored);
 
         assertThat(filters.read(hopper)).isEqualTo(stored);
-        assertThat(filters.get(hopper)).isNotNull();
+        assertThat(filters.index().get(hopper)).isNotNull();
         FilterCodec codec = new FilterCodec(plugin);
         assertThat(codec.read(((Hopper) hopper.getState(false)).getPersistentDataContainer())).isEqualTo(stored);
         // Per side: an Allow row (green pane + stone) and a Deny row (red pane + log); 4 sides; no glow outline.
-        assertThat(filters.displayCount()).isEqualTo(16);
+        assertThat(filters.displays().displayCount()).isEqualTo(16);
         var icons = world.getEntitiesByClass(org.bukkit.entity.ItemDisplay.class);
         assertThat(icons).noneMatch(e -> e.isGlowing());
         assertThat(icons).allMatch(e -> e.getItemDisplayTransform() == org.bukkit.entity.ItemDisplay.ItemDisplayTransform.GUI);
@@ -137,8 +121,8 @@ class FilterIntegrationTest extends PluginTestBase {
         assertThat(icons).filteredOn(e -> e.getItemStack().getType() == Material.RED_STAINED_GLASS_PANE).hasSize(4);
 
         filters.write(hopper, List.of());
-        assertThat(filters.get(hopper)).isNull();
-        assertThat(filters.displayCount()).isZero();
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.displays().displayCount()).isZero();
     }
 
     @Test
@@ -151,10 +135,10 @@ class FilterIntegrationTest extends PluginTestBase {
 
         filters.chunkUnloaded(world.getChunkAt(0, 0));
 
-        assertThat(filters.get(unloading)).isNull();
-        assertThat(filters.get(staying)).isNotNull();
-        assertThat(filters.indexedCount()).isEqualTo(1);
-        assertThat(filters.displayCount()).isEqualTo(8);
+        assertThat(filters.index().get(unloading)).isNull();
+        assertThat(filters.index().get(staying)).isNotNull();
+        assertThat(filters.index().indexedCount()).isEqualTo(1);
+        assertThat(filters.displays().displayCount()).isEqualTo(8);
     }
 
     @Test
@@ -202,8 +186,8 @@ class FilterIntegrationTest extends PluginTestBase {
         Inventory source = chestOfDirtAndStone();
         Inventory into = inventoryOf(hopper);
         List<Inventory> changed = new ArrayList<>();
-        FilterListener listener = new FilterListener(plugin.services(), filters, plugin.services().get(LinkService.class),
-                plugin.services().get(ChestLinkService.class), changed::add, _ -> false);
+        FilterListener listener = new FilterListener(services(), filters, filters.index(), features().protection(),
+                features().chestLinks(), changed::add);
 
         listener.onMove(new InventoryMoveItemEvent(source, ItemStack.of(Material.DIRT), into, false));
 
@@ -245,8 +229,8 @@ class FilterIntegrationTest extends PluginTestBase {
         server.getPluginManager()
                 .callEvent(new BlockExplodeEvent(hopper, hopper.getState(), new ArrayList<>(List.of(hopper)), 1f, ExplosionResult.DESTROY));
 
-        assertThat(filters.get(hopper)).isNull();
-        assertThat(filters.displayCount()).isZero();
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.displays().displayCount()).isZero();
     }
 
     @ParameterizedTest
@@ -382,7 +366,7 @@ class FilterIntegrationTest extends PluginTestBase {
         chest.setType(Material.CHEST);
         PlayerMock alice = server.addPlayer("Alice");
         WallSigns.write(alice, chest, "[ChestLink]", "mats");
-        Inventory group = ((ChestLinkGroup) plugin.services().groups().find(GroupType.CHESTLINK, alice.getUniqueId(), "mats")).inventory();
+        Inventory group = ((ChestLinkGroup) services().groups().find(GroupType.CHESTLINK, alice.getUniqueId(), "mats")).inventory();
         group.setItem(0, ItemStack.of(Material.DIRT, 5));
         group.setItem(1, ItemStack.of(Material.STONE, 5));
 
@@ -397,7 +381,7 @@ class FilterIntegrationTest extends PluginTestBase {
     @Test
     void editorAddsCyclesMovesRemovesAndClears() {
         Block hopper = hopperAt(0);
-        FilterEditorHolder editor = new FilterEditorHolder(hopper, List.of(), plugin.services().messages(), filters, (p, b) -> null);
+        FilterEditorHolder editor = new FilterEditorHolder(hopper, List.of(), services().messages(), filters, (p, b) -> null);
         var LEFT = FilterEditorHolder.Click.LEFT;
 
         // Empty rows show coloured placeholders explaining what to do.
@@ -443,11 +427,31 @@ class FilterIntegrationTest extends PluginTestBase {
         Block hopper = hopperAt(0);
         PlayerMock player = server.addPlayer();
         FilterEditorHolder editor = new FilterEditorHolder(hopper, List.of(filter(Material.DIAMOND, Mode.ALLOW, Match.EXACT)),
-                plugin.services().messages(), filters, (p, b) -> null);
+                services().messages(), filters, (p, b) -> null);
         player.openInventory(editor.getInventory());
 
         server.getPluginManager().disablePlugin(plugin);
 
+        assertThat(player.getOpenInventory().getTopInventory()).isNotSameAs(editor.getInventory());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"feature", "world"})
+    void anOpenEditorStopsSavingWhenSettingsRevokeAccess(String reason) {
+        Block hopper = hopperAt(0);
+        List<HopperFilter> original = List.of(filter(Material.COAL, Mode.ALLOW, Match.TYPE));
+        filters.write(hopper, original);
+        PlayerMock player = server.addPlayer();
+        FilterEditorHolder editor = openEditorOn(hopper, player);
+        switch (reason) {
+            case "feature" -> reconfigure("features.hopper-filters", false);
+            case "world" -> reconfigure("worlds.blacklist", List.of("world"));
+            default -> throw new IllegalArgumentException(reason);
+        }
+
+        editor.onClick(player, FilterEditorHolder.CLEAR_SLOT, null, ClickType.LEFT);
+
+        assertThat(filters.read(hopper)).containsExactlyElementsOf(original);
         assertThat(player.getOpenInventory().getTopInventory()).isNotSameAs(editor.getInventory());
     }
 
@@ -541,13 +545,13 @@ class FilterIntegrationTest extends PluginTestBase {
     void disablingHopperFiltersOnReloadDropsTheIndexAndDisplays() throws IOException {
         Block hopper = hopperAt(0);
         filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
-        assertThat(filters.indexedCount()).isEqualTo(1);
+        assertThat(filters.index().indexedCount()).isEqualTo(1);
 
         setHopperFilters(false);
 
-        assertThat(filters.get(hopper)).isNull();
-        assertThat(filters.indexedCount()).isZero();
-        assertThat(filters.displayCount()).isZero();
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.index().indexedCount()).isZero();
+        assertThat(filters.displays().displayCount()).isZero();
         assertThat(world.getEntitiesByClass(ItemDisplay.class)).isEmpty();
     }
 
@@ -561,9 +565,9 @@ class FilterIntegrationTest extends PluginTestBase {
         filters.chunkLoaded(hopper.getChunk());
 
         assertThat(filters.read(hopper)).isEqualTo(stored);
-        assertThat(filters.get(hopper)).isNull();
-        assertThat(filters.indexedCount()).isZero();
-        assertThat(filters.displayCount()).isZero();
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.index().indexedCount()).isZero();
+        assertThat(filters.displays().displayCount()).isZero();
         assertThat(world.getEntitiesByClass(ItemDisplay.class)).isEmpty();
     }
 
@@ -575,9 +579,9 @@ class FilterIntegrationTest extends PluginTestBase {
 
         setHopperFilters(true);
 
-        assertThat(filters.get(hopper)).isNotNull();
-        assertThat(filters.indexedCount()).isEqualTo(1);
-        assertThat(filters.displayCount()).isEqualTo(8);
+        assertThat(filters.index().get(hopper)).isNotNull();
+        assertThat(filters.index().indexedCount()).isEqualTo(1);
+        assertThat(filters.displays().displayCount()).isEqualTo(8);
     }
 
     @Test
@@ -587,7 +591,7 @@ class FilterIntegrationTest extends PluginTestBase {
 
         server.getPluginManager().callEvent(new BlockBreakEvent(hopper, server.addPlayer()));
 
-        assertThat(filters.get(hopper)).isNull();
-        assertThat(filters.displayCount()).isZero();
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.displays().displayCount()).isZero();
     }
 }

@@ -3,8 +3,10 @@ package com.jamesdpeters.chestsplusplus.link;
 import com.jamesdpeters.chestsplusplus.core.Holders;
 import com.jamesdpeters.chestsplusplus.core.Services;
 import com.jamesdpeters.chestsplusplus.display.DisplayService;
+import com.jamesdpeters.chestsplusplus.message.GroupMessage;
 import com.jamesdpeters.chestsplusplus.message.Message;
 import com.jamesdpeters.chestsplusplus.message.Messages;
+import com.jamesdpeters.chestsplusplus.message.Refusal;
 import com.jamesdpeters.chestsplusplus.model.Node;
 import com.jamesdpeters.chestsplusplus.model.StorageGroup;
 import java.util.List;
@@ -42,6 +44,8 @@ public final class NodeListener implements Listener {
 
     private final Services services;
     private final LinkService links;
+    private final Checks checks;
+    private final Handlers handlers;
     private final DisplayService displays;
     private final LinkItem linkItems;
 
@@ -56,9 +60,7 @@ public final class NodeListener implements Listener {
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     void onBreakWhileDisabled(BlockBreakEvent event) {
         StorageGroup group = services.groupAt(event.getBlock());
-        if (group == null || links.isFeatureEnabled(group.type())) return;
-        event.setCancelled(true);
-        services.send(event.getPlayer(), Message.ERROR_FEATURE_DISABLED);
+        if (group != null && checks.refused(event.getPlayer(), checks.enabled(group.type()))) event.setCancelled(true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -70,18 +72,15 @@ public final class NodeListener implements Listener {
         StorageGroup group = services.groups().byId(node.groupId());
         Location dropAt = block.getLocation().clone().add(0.5, 0.5, 0.5);
         ItemStack tool = player.getInventory().getItemInMainHand();
-        boolean silkTouch = player.getGameMode() != GameMode.CREATIVE && tool.containsEnchantment(Enchantment.SILK_TOUCH) && group != null;
-        if (silkTouch) {
+        StorageGroup silkTouched = player.getGameMode() != GameMode.CREATIVE && tool.containsEnchantment(Enchantment.SILK_TOUCH) ? group : null;
+        if (silkTouched != null) {
             event.setDropItems(false);
-            block.getWorld().dropItemNaturally(dropAt, linkItems.create(group, block.getType(), services.messages()));
+            block.getWorld().dropItemNaturally(dropAt, linkItems.create(silkTouched, block.getType(), services.messages()));
         }
-        links.unlink(node.pos(), dropAt, silkTouch);
+        links.unlink(node.pos(), dropAt, silkTouched != null);
         if (group == null) return;
         boolean removed = services.groups().byId(group.id()) == null;
-        Message message = removed
-                ? group.type().pick(Message.CHESTLINK_REMOVED, Message.AUTOCRAFT_REMOVED)
-                : group.type().pick(Message.CHESTLINK_UNLINKED, Message.AUTOCRAFT_UNLINKED);
-        services.send(player, message, Messages.group(group));
+        services.send(player, (removed ? GroupMessage.REMOVED : GroupMessage.UNLINKED).of(group.type()), Messages.group(group));
     }
 
     /** Refuses a link item the player may not place. The linking itself waits for {@link #onPlaceFinal}. */
@@ -90,10 +89,7 @@ public final class NodeListener implements Listener {
         StorageGroup group = linkedGroup(event.getItemInHand());
         if (group == null) return;
         Player player = event.getPlayer();
-        Message refusal = relinkRefusal(player, group, event.getBlockPlaced());
-        if (refusal == null) return;
-        services.send(player, refusal, Messages.group(group));
-        event.setCancelled(true);
+        if (checks.refused(player, relinkRefusal(player, group, event.getBlockPlaced()))) event.setCancelled(true);
     }
 
     /**
@@ -113,7 +109,8 @@ public final class NodeListener implements Listener {
 
     private @Nullable StorageGroup linkedGroup(ItemStack item) {
         LinkItem.Link link = linkItems.read(item);
-        StorageGroup group = link == null ? null : services.groups().byId(link.groupId());
+        if (link == null) return null;
+        StorageGroup group = services.groups().byId(link.groupId());
         return group != null && group.type() == link.type() ? group : null;
     }
 
@@ -121,18 +118,13 @@ public final class NodeListener implements Listener {
     private boolean relink(BlockPlaceEvent event, StorageGroup group) {
         Player player = event.getPlayer();
         Block block = event.getBlockPlaced();
-        GroupTypeHandler handler = links.handler(group.type());
-        if (handler == null || !handler.isValidBlock(block)) return false;
-        links.join(player, group, block, Holders.facing(player).getOppositeFace(),
-                group.type().pick(Message.CHESTLINK_LINKED, Message.AUTOCRAFT_LINKED));
+        if (!handlers.of(group).isValidBlock(block)) return false;
+        links.join(player, group, block, Holders.facing(player).getOppositeFace(), GroupMessage.LINKED.of(group.type()));
         return true;
     }
 
-    private @Nullable Message relinkRefusal(Player player, StorageGroup group, Block block) {
-        Message refusal = links.linkingRefusal(player, group.type(), block.getWorld());
-        if (refusal != null) return refusal;
-        if (!services.access().canAccess(player.getUniqueId(), player, group)) return Message.ERROR_NO_ACCESS;
-        return null;
+    private @Nullable Refusal relinkRefusal(Player player, StorageGroup group, Block block) {
+        return Checks.first(links.linkingRefusal(player, group.type(), block.getWorld()), checks.use(player, group));
     }
 
     /** A chest placed next to a linked chest must not merge with it. */

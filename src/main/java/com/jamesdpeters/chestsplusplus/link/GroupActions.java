@@ -1,22 +1,25 @@
 package com.jamesdpeters.chestsplusplus.link;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
+import com.jamesdpeters.chestsplusplus.GroupPermission;
 import com.jamesdpeters.chestsplusplus.Permissions;
 import com.jamesdpeters.chestsplusplus.access.AccessService;
 import com.jamesdpeters.chestsplusplus.access.AccessibleGroups;
-import com.jamesdpeters.chestsplusplus.chestlink.ChestLinkService;
+import com.jamesdpeters.chestsplusplus.core.PaperApi;
 import com.jamesdpeters.chestsplusplus.core.PlayerNames;
 import com.jamesdpeters.chestsplusplus.core.Services;
+import com.jamesdpeters.chestsplusplus.message.GroupMessage;
 import com.jamesdpeters.chestsplusplus.message.Message;
 import com.jamesdpeters.chestsplusplus.message.Messages;
+import com.jamesdpeters.chestsplusplus.message.Refusal;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
 import com.jamesdpeters.chestsplusplus.model.GroupType;
 import com.jamesdpeters.chestsplusplus.model.SortMode;
 import com.jamesdpeters.chestsplusplus.model.StorageGroup;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import java.util.List;
-import java.util.Locale;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import lombok.RequiredArgsConstructor;
 import net.kyori.adventure.text.event.ClickEvent;
@@ -36,7 +39,10 @@ public final class GroupActions {
 
     private final Services services;
     private final LinkService links;
-    private final ChestLinkService chestLinks;
+    private final Handlers handlers;
+    private final Checks checks;
+    /** {@code ChestLinkService::setSortMode}, passed in because link can't depend on chestlink. */
+    private final BiConsumer<ChestLinkGroup, SortMode> setSortMode;
 
     /** Resolves {@code input} for {@code player}; messages and returns null if it isn't an accessible group. */
     public @Nullable StorageGroup find(Player player, GroupType type, String input) {
@@ -46,50 +52,56 @@ public final class GroupActions {
                 services.send(player, Message.ERROR_UNKNOWN_GROUP, Messages.text("group", input));
                 yield null;
             }
-            case LinkService.Resolved.Error error -> {
-                links.send(player, error);
+            case LinkService.Resolved.Refused refused -> {
+                services.send(player, refused.refusal());
                 yield null;
             }
         };
     }
 
     public boolean openRemote(Player player, StorageGroup group) {
-        if (!isEnabled(player, group.type()) || !require(player, Permissions.remote(group.type())) || blacklisted(player) || !canUse(player, group)) {
+        GroupType type = group.type();
+        if (checks.refused(player, checks.enabled(type), checks.permission(player, Permissions.of(type, GroupPermission.REMOTE)),
+                checks.allowedWorld(player.getWorld()), checks.use(player, group))) {
             return false;
         }
-        GroupTypeHandler handler = links.handler(group.type());
-        if (handler == null) return false;
-        handler.openRemote(player, group);
+        handlers.of(group).openRemote(player, group);
         return true;
     }
 
     public boolean remove(Player player, StorageGroup group) {
-        if (!isEnabled(player, group.type()) || !require(player, Permissions.remove(group.type())) || !canManage(player, group)) return false;
-        links.removeGroup(group, player.getLocation());
-        services.send(player, group.type().pick(Message.CHESTLINK_REMOVED, Message.AUTOCRAFT_REMOVED),
-                Messages.group(group));
+        GroupType type = group.type();
+        if (checks.refused(player, checks.enabled(type), checks.permission(player, Permissions.of(type, GroupPermission.REMOVE)),
+                checks.manage(player, group))) {
+            return false;
+        }
+        links.removeGroup(group, PaperApi.location(player));
+        services.send(player, GroupMessage.REMOVED.of(type), Messages.group(group));
         return true;
     }
 
     public boolean rename(Player player, StorageGroup group, String newName) {
-        if (!isEnabled(player, group.type()) || !canManage(player, group)) return false;
+        if (checks.refused(player, checks.enabled(group.type()), checks.manage(player, group))) return false;
         return links.rename(player, group, newName);
     }
 
     public boolean setPublic(Player player, StorageGroup group, boolean isPublic) {
-        if (!isEnabled(player, group.type()) || !canManage(player, group)) return false;
+        if (checks.refused(player, checks.enabled(group.type()), checks.manage(player, group))) return false;
         links.setPublic(group, isPublic);
-        services.send(player, group.type().pick(Message.CHESTLINK_PUBLIC, Message.AUTOCRAFT_PUBLIC),
+        services.send(player, GroupMessage.PUBLIC.of(group.type()),
                 Messages.group(group),
                 Messages.component("state", services.messages().get(isPublic ? Message.STATE_PUBLIC : Message.STATE_PRIVATE)));
         return true;
     }
 
     public boolean sort(Player player, ChestLinkGroup group, SortMode mode) {
-        if (!isEnabled(player, group.type()) || !require(player, Permissions.CHESTLINK_SORT) || !canManage(player, group)) return false;
-        chestLinks.setSortMode(group, mode);
+        if (checks.refused(player, checks.enabled(group.type()), checks.permission(player, Permissions.CHESTLINK_SORT),
+                checks.manage(player, group))) {
+            return false;
+        }
+        setSortMode.accept(group, mode);
         services.send(player, Message.CHESTLINK_SORT_MODE, Messages.group(group),
-                Messages.text("mode", mode.name().toLowerCase(Locale.ROOT)));
+                Messages.text("mode", mode.key()));
         return true;
     }
 
@@ -120,7 +132,7 @@ public final class GroupActions {
     }
 
     public void listMembers(Player player, StorageGroup group) {
-        if (!isEnabled(player, group.type()) || !canUse(player, group)) return;
+        if (checks.refused(player, checks.enabled(group.type()), checks.use(player, group))) return;
         if (group.members().isEmpty()) {
             services.send(player, Message.MEMBERS_NONE, Messages.group(group));
             return;
@@ -130,7 +142,7 @@ public final class GroupActions {
     }
 
     public void trust(Player player, String name, Runnable after) {
-        if (!require(player, Permissions.TRUST)) return;
+        if (checks.refused(player, checks.permission(player, Permissions.TRUST))) return;
         lookup(player, name, trusted -> {
             if (trusted.equals(player.getUniqueId())) {
                 services.send(player, Message.ERROR_SELF);
@@ -143,7 +155,7 @@ public final class GroupActions {
     }
 
     public void untrust(Player player, String name, Runnable after) {
-        if (!require(player, Permissions.TRUST)) return;
+        if (checks.refused(player, checks.permission(player, Permissions.TRUST))) return;
         lookup(player, name, trusted -> {
             links.untrust(player.getUniqueId(), trusted);
             services.send(player, Message.TRUST_REMOVED, Messages.player(name));
@@ -152,7 +164,7 @@ public final class GroupActions {
     }
 
     public void listTrust(Player player) {
-        if (!require(player, Permissions.TRUST)) return;
+        if (checks.refused(player, checks.permission(player, Permissions.TRUST))) return;
         List<UUID> trusted = List.copyOf(services.trust().trustedBy(player.getUniqueId()));
         if (trusted.isEmpty()) {
             services.send(player, Message.TRUST_NONE);
@@ -162,54 +174,23 @@ public final class GroupActions {
     }
 
     public void list(Player player, GroupType type) {
-        if (!isEnabled(player, type)) return;
+        if (checks.refused(player, checks.enabled(type))) return;
         AccessibleGroups accessible = services.access().accessibleGroups(player.getUniqueId(), AccessService.hasBypass(player), type);
         if (accessible.groups().isEmpty()) {
-            services.send(player, type.pick(Message.CHESTLINK_LIST_EMPTY, Message.AUTOCRAFT_LIST_EMPTY));
+            services.send(player, GroupMessage.LIST_EMPTY.of(type));
             return;
         }
-        services.send(player, type.pick(Message.CHESTLINK_LIST_HEADER, Message.AUTOCRAFT_LIST_HEADER));
-        GroupTypeHandler handler = links.handler(type);
+        services.send(player, GroupMessage.LIST_HEADER.of(type));
+        GroupTypeHandler<?> handler = handlers.of(type);
         for (StorageGroup group : accessible.groups()) {
             String ref = StringArgumentType.escapeIfRequired(accessible.reference(group));
             String command = type.pick("/chestlink open ", "/autocraft open ") + ref;
-            services.send(player, type.pick(Message.CHESTLINK_LIST_ENTRY, Message.AUTOCRAFT_LIST_ENTRY),
+            services.send(player, GroupMessage.LIST_ENTRY.of(type),
                     Messages.group(group), Messages.text("ref", ref), TagResolver.resolver("open", Tag.styling(ClickEvent.runCommand(command))),
                     Messages.text("owner", accessible.ownerName(group)),
                     Messages.text("nodes", services.nodes().count(group.id())),
-                    Messages.text("items", handler == null ? "" : handler.summary(group)));
+                    Messages.text("items", handler.summary(group)));
         }
-    }
-
-    /** Disabled features keep their groups, but players can't use or change them until the feature is turned back on. */
-    public boolean isEnabled(Player player, GroupType type) {
-        if (links.isFeatureEnabled(type)) return true;
-        services.send(player, Message.ERROR_FEATURE_DISABLED);
-        return false;
-    }
-
-    public boolean canUse(Player player, StorageGroup group) {
-        if (services.access().canAccess(player.getUniqueId(), player, group)) return true;
-        services.send(player, Message.ERROR_NO_ACCESS, Messages.group(group));
-        return false;
-    }
-
-    public boolean canManage(Player player, StorageGroup group) {
-        if (services.access().canManage(player.getUniqueId(), player, group)) return true;
-        services.send(player, Message.ERROR_NOT_OWNER, Messages.group(group));
-        return false;
-    }
-
-    private boolean require(Player player, String permission) {
-        if (player.hasPermission(permission)) return true;
-        services.send(player, Message.ERROR_NO_PERMISSION);
-        return false;
-    }
-
-    private boolean blacklisted(Player player) {
-        if (!services.settings().isBlacklisted(player.getWorld().getName())) return false;
-        services.send(player, Message.ERROR_WORLD_BLACKLISTED);
-        return true;
     }
 
     private void lookupMember(Player player, StorageGroup group, String name, Consumer<UUID> onFound) {
@@ -221,17 +202,20 @@ public final class GroupActions {
 
     /** Also run after an async lookup returns, when the group may have been deleted or the player's rights changed. */
     private boolean canEditMembers(Player player, StorageGroup group) {
-        if (services.groups().byId(group.id()) != group) {
-            services.send(player, Message.ERROR_UNKNOWN_GROUP, Messages.group(group));
-            return false;
-        }
-        return isEnabled(player, group.type()) && require(player, Permissions.members(group.type())) && canManage(player, group);
+        GroupType type = group.type();
+        return !checks.refused(player, exists(group), checks.enabled(type), checks.permission(player, Permissions.of(type, GroupPermission.MEMBERS)),
+                checks.manage(player, group));
+    }
+
+    private @Nullable Refusal exists(StorageGroup group) {
+        return services.groups().byId(group.id()) == group ? null : new Refusal(Message.ERROR_UNKNOWN_GROUP, Messages.group(group));
     }
 
     /**
      * Resolves a player name without blocking the main thread: the cache first, then an async profile
      * lookup whose result is applied back on the main thread.
      */
+    @SuppressWarnings("FutureReturnValueIgnored") // The callback handles a failed lookup.
     private void lookup(Player requester, String name, Consumer<UUID> onFound) {
         OfflinePlayer cached = Bukkit.getOfflinePlayerIfCached(name);
         if (cached != null) {
@@ -240,7 +224,7 @@ public final class GroupActions {
         }
         services.send(requester, Message.TRUST_LOOKING_UP, Messages.player(name));
         PlayerProfile profile = Bukkit.createProfile(name);
-        profile.update().whenComplete((completed, error) -> Bukkit.getScheduler().runTask(services.plugin(), () -> {
+        profile.update().whenComplete((completed, error) -> services.mainThread().nextTick(() -> {
             UUID id = error == null && completed != null && completed.isComplete() ? completed.getId() : null;
             if (id == null) {
                 services.send(requester, Message.ERROR_PLAYER_NOT_FOUND, Messages.player(name));

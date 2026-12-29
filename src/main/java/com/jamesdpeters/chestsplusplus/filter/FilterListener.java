@@ -5,15 +5,16 @@ import com.jamesdpeters.chestsplusplus.chestlink.ChestLinkHolder;
 import com.jamesdpeters.chestsplusplus.chestlink.ChestLinkService;
 import com.jamesdpeters.chestsplusplus.core.Holders;
 import com.jamesdpeters.chestsplusplus.core.InventoryChanges;
+import com.jamesdpeters.chestsplusplus.core.Items;
+import com.jamesdpeters.chestsplusplus.core.PaperApi;
 import com.jamesdpeters.chestsplusplus.core.Services;
-import com.jamesdpeters.chestsplusplus.link.LinkService;
+import com.jamesdpeters.chestsplusplus.link.ProtectionCheck;
 import com.jamesdpeters.chestsplusplus.link.SyntheticMoveEvent;
 import com.jamesdpeters.chestsplusplus.message.Message;
 import java.util.Map;
-import java.util.function.Predicate;
 import lombok.RequiredArgsConstructor;
 import org.bukkit.Material;
-import org.bukkit.NamespacedKey;
+import org.bukkit.Tag;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.Hopper;
@@ -43,14 +44,13 @@ public final class FilterListener implements Listener {
 
     /** Minimum ticks between manual stall-avoidance moves per hopper (vanilla hopper cooldown). */
     static final int STALL_COOLDOWN_TICKS = 8;
-    public static final NamespacedKey FURNACE_FUEL_BOTTOM_TAKEABLE = NamespacedKey.minecraft("furnace_fuel_bottom_takeable");
 
     private final Services services;
     private final FilterService filters;
-    private final LinkService links;
+    private final FilterIndex index;
+    private final ProtectionCheck protection;
     private final ChestLinkService chestLinks;
     private final InventoryChanges changes;
-    private final Predicate<Material> furnaceFuelTakeable;
 
     private boolean enabled() {
         return services.settings().features().hopperFilters();
@@ -67,7 +67,7 @@ public final class FilterListener implements Listener {
         if (event instanceof SyntheticMoveEvent synthetic && synthetic.relayed()) return;
         // Hopper blocks only (minecart hoppers have an entity holder).
         if (!(Holders.of(destination) instanceof Hopper hopper)) return;
-        CompiledFilter filter = filters.get(hopper.getWorld().getUID(), hopper.getX(), hopper.getY(), hopper.getZ());
+        CompiledFilter filter = index.get(hopper.getWorld().getUID(), hopper.getX(), hopper.getY(), hopper.getZ());
         if (filter == null || filter.accepts(event.getItem())) return;
         event.setCancelled(true);
         if (!(event instanceof SyntheticMoveEvent)) avoidStall(event.getSource(), destination, filter, event.getItem().getAmount());
@@ -78,7 +78,7 @@ public final class FilterListener implements Listener {
         Inventory inventory = event.getInventory();
         if (inventory.getType() != InventoryType.HOPPER || !enabled()) return;
         if (!(Holders.of(inventory) instanceof Hopper hopper)) return;
-        CompiledFilter filter = filters.get(hopper.getWorld().getUID(), hopper.getX(), hopper.getY(), hopper.getZ());
+        CompiledFilter filter = index.get(hopper.getWorld().getUID(), hopper.getX(), hopper.getY(), hopper.getZ());
         if (filter != null && !filter.accepts(event.getItem().getItemStack())) event.setCancelled(true);
     }
 
@@ -90,10 +90,10 @@ public final class FilterListener implements Listener {
     private void avoidStall(Inventory source, Inventory destination, CompiledFilter filter, int amount) {
         int now = services.plugin().getServer().getCurrentTick();
         if (!filter.manualMoveAllowed(now)) return;
-        ItemStack[] contents = source.getContents();
+        @Nullable ItemStack[] contents = PaperApi.contents(source);
         for (int slot = 0; slot < contents.length; slot++) {
             ItemStack item = contents[slot];
-            if (item == null || item.isEmpty() || !canExtract(source, slot, item) || !filter.accepts(item)) continue;
+            if (!Items.present(item) || !canExtract(source, slot, item) || !filter.accepts(item)) continue;
             ItemStack moving = item.asQuantity(Math.min(amount, item.getAmount()));
             if (!SyntheticMoveEvent.allows(source, moving, destination)) {
                 filter.allowManualMoveAt(now + STALL_COOLDOWN_TICKS);
@@ -113,10 +113,10 @@ public final class FilterListener implements Listener {
     }
 
     /** Stall avoidance must obey the slots and items vanilla hoppers can take from a machine's bottom face. */
-    private boolean canExtract(Inventory source, int slot, ItemStack item) {
+    private static boolean canExtract(Inventory source, int slot, ItemStack item) {
         return switch (source.getType()) {
-            case FURNACE, BLAST_FURNACE, SMOKER -> slot == 2 || slot == 1 && furnaceFuelTakeable.test(item.getType());
-            case BREWING -> slot < 3 || slot == 3 && item.getType() == Material.GLASS_BOTTLE;
+            case FURNACE, BLAST_FURNACE, SMOKER -> slot == 2 || (slot == 1 && Tag.ITEMS_FURNACE_FUEL_BOTTOM_TAKEABLE.isTagged(item.getType()));
+            case BREWING -> slot < 3 || (slot == 3 && item.getType() == Material.GLASS_BOTTLE);
             default -> true;
         };
     }
@@ -124,7 +124,7 @@ public final class FilterListener implements Listener {
     /** At MONITOR, like {@link LinkService#claimNodeClick}: the DENY cancels the event, so every protection plugin must have passed it first. */
     @EventHandler(priority = EventPriority.MONITOR)
     void onInteract(PlayerInteractEvent event) {
-        if (event.getAction() != Action.RIGHT_CLICK_BLOCK || links.isFiringSyntheticInteract()) return;
+        if (event.getAction() != Action.RIGHT_CLICK_BLOCK || protection.isFiringSyntheticInteract()) return;
         Block block = event.getClickedBlock();
         Player player = event.getPlayer();
         if (block == null || block.getType() != Material.HOPPER || !player.isSneaking()) return;
@@ -152,7 +152,7 @@ public final class FilterListener implements Listener {
         if (!enabled()) return Message.ERROR_FEATURE_DISABLED;
         if (!player.hasPermission(Permissions.FILTER)) return Message.ERROR_NO_PERMISSION;
         if (services.settings().isBlacklisted(hopper.getWorld().getName())) return Message.ERROR_WORLD_BLACKLISTED;
-        if (!protectionChecked && !links.passesProtection(player, hopper, BlockFace.UP)) return Message.ERROR_PROTECTED;
+        if (!protectionChecked && !protection.passes(player, hopper, BlockFace.UP)) return Message.ERROR_PROTECTED;
         return null;
     }
 

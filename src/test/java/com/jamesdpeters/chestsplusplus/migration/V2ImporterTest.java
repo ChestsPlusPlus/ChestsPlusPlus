@@ -11,6 +11,7 @@ import com.jamesdpeters.chestsplusplus.config.Settings;
 import com.jamesdpeters.chestsplusplus.core.BlockPos;
 import com.jamesdpeters.chestsplusplus.model.AutoCraftGroup;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
+import com.jamesdpeters.chestsplusplus.model.GroupListener;
 import com.jamesdpeters.chestsplusplus.model.GroupRegistry;
 import com.jamesdpeters.chestsplusplus.model.GroupType;
 import com.jamesdpeters.chestsplusplus.model.Node;
@@ -82,11 +83,12 @@ class V2ImporterTest extends PluginTestBase {
         persistence.register(cleanupStore);
         persistence.register(stateStore);
         persistence.register(pendingStore);
-        trust.onChange(trustStore::markDirty);
-        cleanup.onChange(cleanupStore::markDirty);
-        state.onChange(stateStore::markDirty);
-        pending.onChange(pendingStore::markDirty);
-        groups.onRemove(pending::removeGroup);
+        trust.listen(trustStore::markDirty);
+        cleanup.listen(cleanupStore::markDirty);
+        state.listen(stateStore::markDirty);
+        pending.listen(pendingStore::markDirty);
+        groups.listen(groupStore::markDirty);
+        groups.listen(GroupListener.removals(group -> pending.removeGroup(group.id())));
         persistence.load();
         importer = new V2Importer(groups, nodes, trust, groupStore, persistence, cleanup, new WorldUids(server, () -> dir.toFile()), state, pending,
                 () -> settings, spawned::add);
@@ -140,6 +142,21 @@ class V2ImporterTest extends PluginTestBase {
         assertThat(report.lines()).anyMatch(line -> line.contains("Broken"))
                 .anyMatch(line -> line.contains("'lost_world' wasn't found"))
                 .anyMatch(line -> line.contains("removedpack:thing"));
+    }
+
+    @Test
+    void locationsSavedByWorldKeyAreLinked() {
+        String data = V2Fixtures.keyedStorage(world.getKey().asString(), "minecraft:schneckenhaus");
+
+        ImportReport report = importer.run(V2Storage.parse(data), true);
+
+        ChestLinkGroup sorter = chest(ALICE, "sorter-in");
+        assertThat(nodes.nodesOf(sorter.id())).containsExactly(new Node(at(0, 64, 0), BlockFace.NORTH, sorter.id()));
+        assertThat(pending.forGroup(sorter.id()))
+                .containsExactly(new V2PendingLocations.LocationRow(sorter.id(), "minecraft:schneckenhaus", 2, 28, 5));
+        assertThat(report.nodes()).isOne();
+        assertThat(report.lines()).anyMatch(line -> line.contains("could not be read"))
+                .anyMatch(line -> line.contains("'minecraft:schneckenhaus' wasn't found"));
     }
 
     @Test

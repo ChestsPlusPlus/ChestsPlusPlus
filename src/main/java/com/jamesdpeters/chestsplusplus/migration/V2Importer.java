@@ -111,7 +111,7 @@ public final class V2Importer {
         ImportReport execute() {
             data.groups().forEach(this::importGroup);
             data.parties().forEach(this::importParty);
-            newGroups.keySet().forEach(this::checkLimit);
+            newGroups.forEach(this::checkLimit);
             return report;
         }
 
@@ -214,10 +214,10 @@ public final class V2Importer {
             }
         }
 
-        private void checkLimit(OwnerType key) {
+        private void checkLimit(OwnerType key, int added) {
             Settings.Limits limits = settings.get().limits();
             int limit = key.type().pick(limits.chestlinkDefault(), limits.autocraftDefault());
-            int count = groups.ownedBy(key.owner(), key.type()).size() + (apply ? 0 : newGroups.get(key));
+            int count = groups.ownedBy(key.owner(), key.type()).size() + (apply ? 0 : added);
             if (limit >= 0 && count > limit) report.overLimit(PlayerNames.of(key.owner()), key.type(), count, limit);
         }
 
@@ -225,11 +225,7 @@ public final class V2Importer {
             for (long id : adopted) {
                 StorageGroup group = groups.byId(id);
                 nodes.removeGroup(id);
-                pending.removeGroup(id);
-                if (group != null) {
-                    groups.remove(group);
-                    groupStore.markDirty(group);
-                }
+                if (group != null) groups.remove(group);
             }
             addedBlocks.forEach(cleanup::forget);
             addedTrust.forEach(party -> party.members().forEach(member -> trust.untrust(party.owner(), member)));

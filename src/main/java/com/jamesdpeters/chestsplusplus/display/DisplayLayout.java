@@ -1,5 +1,6 @@
 package com.jamesdpeters.chestsplusplus.display;
 
+import com.jamesdpeters.chestsplusplus.core.Items;
 import java.util.List;
 import java.util.Set;
 import org.bukkit.Material;
@@ -146,7 +147,7 @@ public final class DisplayLayout {
         };
     }
 
-    public static final BlockFace[] HORIZONTAL = {BlockFace.NORTH, BlockFace.EAST, BlockFace.SOUTH, BlockFace.WEST};
+    public static final List<BlockFace> HORIZONTAL = List.of(BlockFace.NORTH, BlockFace.EAST, BlockFace.SOUTH, BlockFace.WEST);
 
     private static Placement place(BlockFace face, double out, double height) {
         return new Placement(0.5 + face.getModX() * out, height, 0.5 + face.getModZ() * out, yaw(face) + ITEM_YAW_OFFSET);
@@ -159,7 +160,7 @@ public final class DisplayLayout {
      * as flat. A heuristic: Paper doesn't expose item model types.
      */
     public static Shape shapeOf(@Nullable ItemStack item) {
-        if (item == null || item.isEmpty()) return Shape.FLAT;
+        if (!Items.present(item)) return Shape.FLAT;
         Material type = item.getType();
         if (!type.isBlock()) return Shape.FLAT;
         if (type.isOccluding()) return Shape.BLOCK;

@@ -3,6 +3,7 @@ package com.jamesdpeters.chestsplusplus.persistence;
 import static java.util.stream.Collectors.groupingBy;
 
 import com.jamesdpeters.chestsplusplus.core.BlockPos;
+import com.jamesdpeters.chestsplusplus.core.PaperApi;
 import com.jamesdpeters.chestsplusplus.model.AutoCraftGroup;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
 import com.jamesdpeters.chestsplusplus.model.GroupRegistry;
@@ -150,8 +151,9 @@ public final class GroupStore implements TrackedStore<Long, GroupSnapshot> {
     private StorageGroup register(GroupSnapshot snapshot) {
         GroupRow row = snapshot.group();
         StorageGroup group = group(row);
-        groups.add(group);
+        // Built in full before it is added, so the registry tells no listeners.
         snapshot.members().forEach(member -> groups.addMember(group, member.member()));
+        groups.add(group);
         snapshot.nodes().forEach(node -> nodes.put(node(node)));
         attach.accept(new LoadedGroup(group, row.items()));
         return group;
@@ -205,7 +207,7 @@ public final class GroupStore implements TrackedStore<Long, GroupSnapshot> {
     /** Clones every slot: {@code getContents()} returns live mirrors, and the items are serialised later on the I/O thread. */
     private static @Nullable ItemStack @Nullable [] contents(ChestLinkGroup chest) {
         if (!chest.hasInventory()) return null;
-        @Nullable ItemStack[] items = chest.inventory().getContents();
+        @Nullable ItemStack[] items = PaperApi.contents(chest.inventory());
         for (int i = 0; i < items.length; i++) {
             ItemStack item = items[i];
             if (item != null) items[i] = item.clone();
@@ -226,11 +228,11 @@ public final class GroupStore implements TrackedStore<Long, GroupSnapshot> {
     }
 
     /** Builds the group without registering it; the AutoCraft result is re-resolved against the live recipes by the attach callback. */
-    private static StorageGroup group(GroupRow row) {
+    private StorageGroup group(GroupRow row) {
         StorageGroup group = switch (row.type()) {
             case CHESTLINK -> {
                 ChestLinkGroup chest = new ChestLinkGroup(row.id(), row.owner(), row.name(), row.createdAt());
-                chest.setSortMode(row.sortMode() == null ? SortMode.OFF : row.sortMode());
+                groups.setSortMode(chest, row.sortMode() == null ? SortMode.OFF : row.sortMode());
                 yield chest;
             }
             case AUTOCRAFT -> {
@@ -240,8 +242,8 @@ public final class GroupStore implements TrackedStore<Long, GroupSnapshot> {
                 yield craft;
             }
         };
-        group.setPublic(row.isPublic());
-        group.setV2Source(row.v2Source());
+        groups.setPublic(group, row.isPublic());
+        groups.setV2Source(group, row.v2Source());
         return group;
     }
 
