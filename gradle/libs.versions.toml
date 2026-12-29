@@ -1,13 +1,11 @@
 [versions]
-# Main code compiles against Paper 26.3. Tests run on 26.2 until MockBukkit ships mockbukkit-v26.3.
 paper = "26.3.build.278-stable"
 paperServer = "26.3"
-paperServerBuild = "146"
+paperServerBuild = "278"
 # Pinned downloads for the E2E server.
-paperServerUrl = "https://fill-data.papermc.io/v1/objects/406c91eac63e900142207a7cc5feb77413fb3d66813c2b595f096612eb6ad212/paper-26.3-146.jar"
-paperServerSha256 = "406c91eac63e900142207a7cc5feb77413fb3d66813c2b595f096612eb6ad212"
-testPaper = "26.2.build.135-stable"
-mockbukkit = "4.117.0"
+paperServerUrl = "https://fill-data.papermc.io/v1/objects/4f241ca112ac83c862ef6ccb06fa9b6f89a2e65a3ca20d0d3e0ab90815683a80/paper-26.3-278.jar"
+paperServerSha256 = "4f241ca112ac83c862ef6ccb06fa9b6f89a2e65a3ca20d0d3e0ab90815683a80"
+mockbukkit = "4.134.1"
 bstats = "3.2.1"
 jspecify = "1.0.1"
 lombok = "1.18.48"
@@ -20,24 +18,23 @@ slf4j = "2.0.20"
 errorprone = "2.50.0"
 nullaway = "0.14.2"
 archunit = "1.5.1"
-viaversion = "5.12.0"
-viaversionUrl = "https://cdn.modrinth.com/data/P1OZGk5p/versions/FaishMnD/ViaVersion-5.12.0.jar"
-viaversionSha512 = "2dfe562109179f08685dc84a66aedf7c810592223b5287b6355ba1e741d1737d015ca0c444b4bc01e5db2a4b10549d5028bf2e3f3337219ded709e44b579a4d8"
+viaversion = "5.13.2"
+viaversionUrl = "https://cdn.modrinth.com/data/P1OZGk5p/versions/kKCCUxhD/ViaVersion-5.13.2.jar"
+viaversionSha512 = "0d296ca31012ebe50d35c34a218be10291d1f670c7ae2b63a5adcb817fdb2607b0a6e3a880c6c7da3ce59e6ebfae5e8fc0649a0e5a8953046ecba3a4e1da0db2"
 # The v2 upgrade test bed (docs/v2-migration.md): ChestsPlusPlus v2 on Paper 1.21.7.
 v2PaperApi = "1.21.7-R0.1-SNAPSHOT"
 v2PaperServer = "1.21.7"
 v2PaperServerBuild = "32"
 v2PaperServerUrl = "https://fill-data.papermc.io/v1/objects/83838188699cb2837e55b890fb1a1d39ad0710285ed633fbf9fc14e9f47ce078/paper-1.21.7-32.jar"
 v2PaperServerSha256 = "83838188699cb2837e55b890fb1a1d39ad0710285ed633fbf9fc14e9f47ce078"
-viabackwards = "5.12.0"
-viabackwardsUrl = "https://cdn.modrinth.com/data/NpvuJQoq/versions/SxGhdsPK/ViaBackwards-5.12.0.jar"
-viabackwardsSha512 = "dba076b3283eb5987e3d37a63b57802e7946cf8a2d3b6f68ff57ddbc4eb648e2084decd212fef2cd0cde5187bc6565959c31b496bfb38000e67e3ffab4c290b3"
+viabackwards = "5.13.2"
+viabackwardsUrl = "https://cdn.modrinth.com/data/NpvuJQoq/versions/dEwi3U1a/ViaBackwards-5.13.2.jar"
+viabackwardsSha512 = "6ac2e023ece0e9b2d4a5400fe2ca48a899a5049b5a446e2bdcc0b4e3b9d5f7167b47e546f5ca755e54dbb3ae1265ecf85f75350c5da915bd7ff38fde3749c33b"
 
 [libraries]
 paper-api = { module = "io.papermc.paper:paper-api", version.ref = "paper" }
-paper-api-test = { module = "io.papermc.paper:paper-api", version.ref = "testPaper" }
 paper-api-v2 = { module = "io.papermc.paper:paper-api", version.ref = "v2PaperApi" }
-mockbukkit = { module = "org.mockbukkit.mockbukkit:mockbukkit-v26.2", version.ref = "mockbukkit" }
+mockbukkit = { module = "org.mockbukkit.mockbukkit:mockbukkit-v26.3", version.ref = "mockbukkit" }
 bstats-bukkit = { module = "org.bstats:bstats-bukkit", version.ref = "bstats" }
 jspecify = { module = "org.jspecify:jspecify", version.ref = "jspecify" }
 lombok = { module = "org.projectlombok:lombok", version.ref = "lombok" }
