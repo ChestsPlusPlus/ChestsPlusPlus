@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,7 +66,7 @@ public final class BlockMap<V> {
         if (in == null || chunk == null) return List.of();
         List<V> values = new ArrayList<>(chunk.size());
         for (LongIterator it = chunk.iterator(); it.hasNext();) values.add(in.byPos.get(it.nextLong()));
-        return values;
+        return Collections.unmodifiableList(values);
     }
 
     /** Removes everything in one chunk and returns where it was. */
@@ -79,7 +80,7 @@ public final class BlockMap<V> {
             in.byPos.remove(packed);
             removed.add(BlockPos.unpack(world, packed));
         }
-        return removed;
+        return Collections.unmodifiableList(removed);
     }
 
     public void forEach(BiConsumer<BlockPos, V> action) {
