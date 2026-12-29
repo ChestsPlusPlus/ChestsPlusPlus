@@ -19,6 +19,8 @@ plugins {
 val e2eRunDir = layout.projectDirectory.dir("run/e2e")
 val e2eServerPort = 25565
 val e2eRconPort = 25575
+// Ticks a second the suite runs at (src/test/e2e/plugins/tick-rate.ts). The specs count ticks, so this only changes how long it takes.
+val e2eTickRate = providers.gradleProperty("chestsplusplus.e2eTickRate").getOrElse("1000")
 
 val testHarness: SourceSet = sourceSets.create("testHarness")
 
@@ -62,6 +64,8 @@ val startE2eServer = tasks.register<StartE2eServer>("startE2eServer") {
     startupTimeoutSeconds = 300L
     acceptEula = eulaAccepted
     rconPassword = providers.environmentVariable("E2E_RCON_PASSWORD")
+    // Compile the specs first, so a TypeScript error fails the run before the server spends its startup time.
+    mustRunAfter("plugwrightCompileTests")
 }
 
 val stopE2eServer = tasks.register<StopE2eServer>("stopE2eServer") {
@@ -92,6 +96,11 @@ plugwright {
             port.set(e2eServerPort)
             minecraftVersion.set("26.1") // bot protocol; ViaBackwards translates to the 26.3 server
             includeInMatrix.set(true)
+            plugins {
+                local("still-bots")
+                local("fixture-chunks")
+                local("tick-rate") { options["rate"] = e2eTickRate }
+            }
             // Offline-mode server without an auth plugin: every lease gets a fresh, never-reused name.
             accounts {
                 autoRegister {

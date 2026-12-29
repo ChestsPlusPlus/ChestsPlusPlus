@@ -1,22 +1,34 @@
 package com.jamesdpeters.chestsplusplus.persistence;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import com.jamesdpeters.chestsplusplus.ChestsPlusPlus;
 import com.jamesdpeters.chestsplusplus.testing.Tags;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.jdbi.v3.core.Handle;
 import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @Tag(Tags.UNIT)
 class PersistenceTest {
@@ -32,6 +44,7 @@ class PersistenceTest {
         volatile boolean failNextWrite;
         volatile boolean failEveryWrite;
         volatile @Nullable String failingName;
+        volatile @Nullable String failingValue;
 
         EntryStore() {
             this("entries");
@@ -61,7 +74,7 @@ class PersistenceTest {
                 failNextWrite = false;
                 throw new IllegalStateException("simulated failure");
             }
-            if (failEveryWrite || snapshots.stream().anyMatch(entry -> entry.name().equals(failingName))) {
+            if (failEveryWrite || snapshots.stream().anyMatch(entry -> entry.name().equals(failingName) || entry.value().equals(failingValue))) {
                 throw new IllegalStateException("simulated failure");
             }
             table.upsert(handle, snapshots);
@@ -88,13 +101,30 @@ class PersistenceTest {
     @TempDir Path dir;
 
     private final ConcurrentLinkedQueue<Runnable> mainQueue = new ConcurrentLinkedQueue<>();
+    /** Like {@code ChestsPlusPlus.runOnMainThread}, the fake main thread drops tasks once the plugin is disabling. */
+    private volatile boolean disabling;
+    private final Logger logger = Logger.getLogger(ChestsPlusPlus.NAME);
+    private final List<LogRecord> logs = new CopyOnWriteArrayList<>();
+
+    @BeforeEach
+    void captureLogs() {
+        // A filter sees every record logged to this logger; List.add returning true lets each one through.
+        logger.setFilter(logs::add);
+    }
+
+    @AfterEach
+    void releaseLogs() {
+        logger.setFilter(null);
+    }
 
     private Database database() {
         return Database.open("jdbc:sqlite:" + dir.resolve("data.db"));
     }
 
     private Persistence start(Database database, EntryStore... stores) {
-        Persistence persistence = new Persistence(database, mainQueue::add);
+        Persistence persistence = new Persistence(database, task -> {
+            if (!disabling) mainQueue.add(task);
+        });
         for (EntryStore store : stores) persistence.register(store);
         persistence.load();
         return persistence;
@@ -113,6 +143,21 @@ class PersistenceTest {
             Thread.sleep(5);
         }
         assertThat(done.getAsBoolean()).as("condition reached within 10s").isTrue();
+    }
+
+    private void disableAndClose(Persistence persistence) {
+        disabling = true;
+        persistence.close();
+    }
+
+    private Map<String, String> savedRows() {
+        try (Database database = database()) {
+            return rows(database);
+        }
+    }
+
+    private List<String> logged(Level level) {
+        return logs.stream().filter(record -> record.getLevel() == level).map(LogRecord::getMessage).toList();
     }
 
     private static Map<String, String> rows(Database database) {
@@ -226,22 +271,204 @@ class PersistenceTest {
     }
 
     @Test
-    void keyIsGivenUpOnAfterTheRetryLimitUntilItChangesAgain() throws InterruptedException {
+    void keysChangedTogetherAreNeverSavedApart() throws InterruptedException {
         EntryStore store = new EntryStore();
+        EntryStore marker = new EntryStore("markers");
         try (Database database = database()) {
-            Persistence persistence = start(database, store);
+            Persistence persistence = start(database, store, marker);
             store.failingName = "bad";
-            store.set(persistence, "bad", "1");
+            persistence.together(() -> {
+                store.set(persistence, "a", "1");
+                store.set(persistence, "bad", "2");
+                marker.set(persistence, "done", "yes");
+            });
             for (int attempt = 0; attempt <= Persistence.MAX_ATTEMPTS; attempt++) {
-                assertThat(persistence.isDirty(store, "bad")).isTrue();
                 store.set(persistence, "good" + attempt, "1");
                 flushAndWait(persistence);
             }
             assertThat(persistence.pending()).isZero();
             assertThat(rows(database)).containsOnlyKeys("good0", "good1", "good2", "good3");
+            assertThat(rows(database, "markers")).isEmpty();
+
+            store.set(persistence, "a", "3");
+            flushAndWait(persistence);
+            assertThat(rows(database)).doesNotContainKey("a");
+
+            store.failingName = null;
+            flushAndWait(persistence);
+            assertThat(rows(database)).containsEntry("a", "3").containsEntry("bad", "2");
+            assertThat(rows(database, "markers")).containsExactly(Map.entry("done", "yes"));
+        }
+    }
+
+    /** Fails {@code name} on every flush, alongside a key that does commit, until it is given up on. */
+    private void giveUpOn(Persistence persistence, EntryStore store, String name) throws InterruptedException {
+        store.failingName = name;
+        store.set(persistence, name, "1");
+        for (int attempt = 0; attempt <= Persistence.MAX_ATTEMPTS; attempt++) {
+            assertThat(persistence.isDirty(store, name)).isTrue();
+            store.set(persistence, "good" + attempt, "1");
+            flushAndWait(persistence);
+        }
+        assertThat(persistence.pending()).isZero();
+    }
+
+    @Test
+    void duplicateRegistrationDoesNotDiscardPendingChanges() throws InterruptedException {
+        EntryStore store = new EntryStore();
+        try (Database database = database()) {
+            Persistence persistence = start(database, store);
+            store.set(persistence, "a", "1");
+
+            assertThatThrownBy(() -> persistence.register(store)).hasMessageContaining("already registered");
+            flushAndWait(persistence);
+
+            assertThat(rows(database)).containsExactly(Map.entry("a", "1"));
+        }
+    }
+
+    @Test
+    void nestedChangesAreRetriedAsOneUnit() throws InterruptedException {
+        EntryStore store = new EntryStore();
+        EntryStore marker = new EntryStore("markers");
+        try (Database database = database()) {
+            Persistence persistence = start(database, store, marker);
+            store.failingName = "bad";
+            String value = persistence.together(() -> {
+                store.set(persistence, "before", "1");
+                persistence.together(() -> {
+                    store.set(persistence, "bad", "2");
+                    marker.set(persistence, "done", "yes");
+                });
+                store.set(persistence, "after", "3");
+                return "result";
+            });
+            assertThat(value).isEqualTo("result");
+            store.set(persistence, "unrelated", "4");
+            flushAndWait(persistence);
+            flushAndWait(persistence);
+
+            assertThat(rows(database)).containsExactly(Map.entry("unrelated", "4"));
+            assertThat(rows(database, "markers")).isEmpty();
+
+            store.failingName = null;
+            flushAndWait(persistence);
+            assertThat(rows(database)).containsOnlyKeys("before", "bad", "after", "unrelated");
+            assertThat(rows(database, "markers")).containsExactly(Map.entry("done", "yes"));
+        }
+    }
+
+    @Test
+    void overlappingChangesAreRetriedAsOneUnit() throws InterruptedException {
+        EntryStore store = new EntryStore();
+        try (Database database = database()) {
+            Persistence persistence = start(database, store);
+            store.failingName = "bad";
+            persistence.together(() -> {
+                store.set(persistence, "a", "1");
+                store.set(persistence, "shared", "2");
+            });
+            persistence.together(() -> {
+                store.set(persistence, "shared", "3");
+                store.set(persistence, "bad", "4");
+            });
+            store.set(persistence, "unrelated", "5");
+            flushAndWait(persistence);
+            flushAndWait(persistence);
+
+            assertThat(rows(database)).containsExactly(Map.entry("unrelated", "5"));
+
+            store.failingName = null;
+            flushAndWait(persistence);
+            assertThat(rows(database)).containsEntry("a", "1").containsEntry("shared", "3").containsEntry("bad", "4");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void earlierSuccessfulFlushDoesNotSplitALaterFailedUnit(boolean submitBeforeCompletion) throws InterruptedException {
+        EntryStore store = new EntryStore();
+        EntryStore marker = new EntryStore("markers");
+        try (Database database = database()) {
+            Persistence persistence = start(database, store, marker);
+            store.gate = new CountDownLatch(1);
+            store.failingValue = "bad-new";
+            persistence.together(() -> {
+                store.set(persistence, "a", "old");
+                marker.set(persistence, "done", "old");
+            });
+            var first = persistence.flush();
+            store.set(persistence, "a", "bad-new");
+            marker.values.put("done", "new");
+            if (!submitBeforeCompletion) {
+                store.gate.countDown();
+                drainUntil(first::isDone);
+            }
+            var second = persistence.flush();
+            store.gate.countDown();
+            drainUntil(() -> first.isDone() && second.isDone());
+
+            flushAndWait(persistence);
+
+            assertThat(rows(database)).containsExactly(Map.entry("a", "old"));
+            assertThat(rows(database, "markers")).containsExactly(Map.entry("done", "old"));
+
+            store.failingValue = null;
+            flushAndWait(persistence);
+            assertThat(rows(database)).containsExactly(Map.entry("a", "bad-new"));
+            assertThat(rows(database, "markers")).containsExactly(Map.entry("done", "new"));
+        }
+    }
+
+    @Test
+    void throwingChangesRemainDirtyWithoutFormingAnAtomicUnit() throws InterruptedException {
+        EntryStore store = new EntryStore();
+        try (Database database = database()) {
+            Persistence persistence = start(database, store);
+            store.failingName = "bad";
+            assertThatThrownBy(() -> persistence.together(() -> {
+                store.set(persistence, "a", "1");
+                store.set(persistence, "bad", "2");
+                throw new IllegalStateException("changes failed");
+            })).hasMessage("changes failed");
+
+            flushAndWait(persistence);
+            flushAndWait(persistence);
+
+            assertThat(rows(database)).containsExactly(Map.entry("a", "1"));
+            assertThat(persistence.isDirty(store, "bad")).isTrue();
+        }
+    }
+
+    @Test
+    void keyIsGivenUpOnAfterTheRetryLimitUntilItChangesAgain() throws InterruptedException {
+        EntryStore store = new EntryStore();
+        try (Database database = database()) {
+            Persistence persistence = start(database, store);
+            giveUpOn(persistence, store, "bad");
+            assertThat(rows(database)).containsOnlyKeys("good0", "good1", "good2", "good3");
 
             store.failingName = null;
             store.set(persistence, "bad", "2");
+            flushAndWait(persistence);
+
+            assertThat(rows(database)).containsEntry("bad", "2");
+        }
+    }
+
+    @Test
+    void keyGivenUpOnGetsTheFullRetryBudgetWhenItChangesAgain() throws InterruptedException {
+        EntryStore store = new EntryStore();
+        try (Database database = database()) {
+            Persistence persistence = start(database, store);
+            giveUpOn(persistence, store, "bad");
+
+            store.set(persistence, "bad", "2");
+            store.set(persistence, "good", "1");
+            flushAndWait(persistence);
+            assertThat(persistence.isDirty(store, "bad")).isTrue();
+
+            store.failingName = null;
             flushAndWait(persistence);
 
             assertThat(rows(database)).containsEntry("bad", "2");
@@ -279,5 +506,51 @@ class PersistenceTest {
         start(database(), second).close();
 
         assertThat(second.values).containsExactly(Map.entry("a", "1"), Map.entry("b", "2"));
+    }
+
+    @Test
+    void finalWriteThatFailsDuringCloseIsLoggedAndRetried() {
+        EntryStore store = new EntryStore();
+        Persistence persistence = start(database(), store);
+        store.failNextWrite = true;
+        store.set(persistence, "a", "1");
+
+        disableAndClose(persistence);
+
+        assertThat(logged(Level.WARNING)).anyMatch(message -> message.startsWith("Failed to save 1 ChestsPlusPlus change(s)"));
+        assertThat(logged(Level.SEVERE)).isEmpty();
+        assertThat(savedRows()).containsExactly(Map.entry("a", "1"));
+    }
+
+    @Test
+    @SuppressWarnings("FutureReturnValueIgnored") // The delayed gate release is fire-and-forget.
+    void batchStillBeingWrittenWhenCloseStartsIsRetriedIfItFails() {
+        EntryStore store = new EntryStore();
+        Persistence persistence = start(database(), store);
+        store.gate = new CountDownLatch(1);
+        store.failNextWrite = true;
+        store.set(persistence, "a", "1");
+        persistence.flush();
+        CompletableFuture.runAsync(store.gate::countDown, CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS));
+
+        disableAndClose(persistence);
+
+        assertThat(logged(Level.SEVERE)).isEmpty();
+        assertThat(savedRows()).containsExactly(Map.entry("a", "1"));
+    }
+
+    @Test
+    void storeThatAlwaysFailsGivesUpAtCloseAndLogsAnError() {
+        EntryStore store = new EntryStore();
+        EntryStore other = new EntryStore("others");
+        Persistence persistence = start(database(), store, other);
+        store.failEveryWrite = true;
+        store.set(persistence, "a", "1");
+        store.set(persistence, "b", "2");
+
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> disableAndClose(persistence));
+
+        assertThat(logged(Level.SEVERE)).containsExactly("Failed to save 2 ChestsPlusPlus change(s) before shutdown: {EntryStore=2}");
+        assertThat(savedRows()).isEmpty();
     }
 }

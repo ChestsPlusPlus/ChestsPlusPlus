@@ -11,6 +11,7 @@ import com.jamesdpeters.chestsplusplus.config.Settings;
 import com.jamesdpeters.chestsplusplus.core.BlockPos;
 import com.jamesdpeters.chestsplusplus.model.AutoCraftGroup;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
+import com.jamesdpeters.chestsplusplus.model.GroupListener;
 import com.jamesdpeters.chestsplusplus.model.GroupRegistry;
 import com.jamesdpeters.chestsplusplus.model.GroupType;
 import com.jamesdpeters.chestsplusplus.model.Node;
@@ -36,7 +37,6 @@ import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.block.BlockFace;
-import org.bukkit.configuration.MemoryConfiguration;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.ShapedRecipe;
 import org.junit.jupiter.api.AfterEach;
@@ -62,7 +62,7 @@ class V2ImporterTest extends PluginTestBase {
     private GroupStore groupStore;
     private V2Importer importer;
     private boolean failAttach;
-    private Settings settings = Settings.DEFAULTS;
+    private Settings settings = Settings.defaults();
 
     @BeforeEach
     void setUp() {
@@ -83,13 +83,14 @@ class V2ImporterTest extends PluginTestBase {
         persistence.register(cleanupStore);
         persistence.register(stateStore);
         persistence.register(pendingStore);
-        trust.onChange(trustStore::markDirty);
-        cleanup.onChange(cleanupStore::markDirty);
-        state.onChange(stateStore::markDirty);
-        pending.onChange(pendingStore::markDirty);
-        groups.onRemove(pending::removeGroup);
+        trust.listen(trustStore::markDirty);
+        cleanup.listen(cleanupStore::markDirty);
+        state.listen(stateStore::markDirty);
+        pending.listen(pendingStore::markDirty);
+        groups.listen(groupStore::markDirty);
+        groups.listen(GroupListener.removals(group -> pending.removeGroup(group.id())));
         persistence.load();
-        importer = new V2Importer(groups, nodes, trust, groupStore, cleanup, new WorldUids(server, () -> dir.toFile()), state, pending,
+        importer = new V2Importer(groups, nodes, trust, groupStore, persistence, cleanup, new WorldUids(server, () -> dir.toFile()), state, pending,
                 () -> settings, spawned::add);
         server.addRecipe(new ShapedRecipe(NamespacedKey.minecraft("torch"), ItemStack.of(Material.TORCH, 4)).shape("C", "S")
                 .setIngredient('C', Material.COAL)
@@ -141,6 +142,21 @@ class V2ImporterTest extends PluginTestBase {
         assertThat(report.lines()).anyMatch(line -> line.contains("Broken"))
                 .anyMatch(line -> line.contains("'lost_world' wasn't found"))
                 .anyMatch(line -> line.contains("removedpack:thing"));
+    }
+
+    @Test
+    void locationsSavedByWorldKeyAreLinked() {
+        String data = V2Fixtures.keyedStorage(world.getKey().asString(), "minecraft:schneckenhaus");
+
+        ImportReport report = importer.run(V2Storage.parse(data), true);
+
+        ChestLinkGroup sorter = chest(ALICE, "sorter-in");
+        assertThat(nodes.nodesOf(sorter.id())).containsExactly(new Node(at(0, 64, 0), BlockFace.NORTH, sorter.id()));
+        assertThat(pending.forGroup(sorter.id()))
+                .containsExactly(new V2PendingLocations.LocationRow(sorter.id(), "minecraft:schneckenhaus", 2, 28, 5));
+        assertThat(report.nodes()).isOne();
+        assertThat(report.lines()).anyMatch(line -> line.contains("could not be read"))
+                .anyMatch(line -> line.contains("'minecraft:schneckenhaus' wasn't found"));
     }
 
     @Test
@@ -232,9 +248,7 @@ class V2ImporterTest extends PluginTestBase {
 
     @Test
     void groupsOverTheDefaultLimitAreReported() {
-        MemoryConfiguration config = new MemoryConfiguration();
-        config.set("limits.chestlink-default", 2);
-        settings = Settings.from(config);
+        settings = Settings.parse("limits: { chestlink-default: 2 }");
 
         ImportReport report = importFixture(false);
 
@@ -291,6 +305,28 @@ class V2ImporterTest extends PluginTestBase {
         assertThat(database.handle().createQuery("SELECT count(*) FROM groups").mapTo(int.class).one()).isEqualTo(6);
         assertThat(database.handle().createQuery("SELECT count(*) FROM v2_pending_locations").mapTo(int.class).one()).isEqualTo(1);
         assertThat(database.handle().createQuery("SELECT count(*) FROM trust").mapTo(int.class).one()).isZero();
+    }
+
+    @Test
+    void completionIsNotSavedWhileAnyImportedGroupFailsToSave() {
+        database.handle()
+                .execute("CREATE TRIGGER fail_iron BEFORE INSERT ON groups WHEN NEW.name = 'iron' BEGIN SELECT RAISE(ABORT, 'bad row'); END");
+        importFixture(true);
+        for (int attempt = 0; attempt < 2; attempt++) assertThatThrownBy(() -> persistence.flush().join()).hasCauseInstanceOf(RuntimeException.class);
+        assertThat(count("groups")).isZero();
+        assertThat(count("nodes")).isZero();
+        assertThat(count("migration_state")).isZero();
+        assertThat(count("v2_pending_locations")).isZero();
+
+        database.handle().execute("DROP TRIGGER fail_iron");
+        persistence.flush().join();
+
+        assertThat(count("groups")).isEqualTo(6);
+        assertThat(count("migration_state")).isOne();
+    }
+
+    private int count(String table) {
+        return database.handle().createQuery("SELECT count(*) FROM " + table).mapTo(int.class).one();
     }
 
     private static void writeUid(Path file, UUID uuid) throws IOException {

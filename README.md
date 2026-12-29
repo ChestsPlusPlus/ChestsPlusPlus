@@ -1,12 +1,12 @@
 # ChestsPlusPlus
 
-<a href="https://www.buymeacoffee.com/jamespeters"><img src="https://img.buymeacoffee.com/button-api/?text=Buy me a beer&emoji=🍺&slug=jamespeters&button_colour=FF5F5F&font_colour=ffffff&font_family=Cookie&outline_colour=000000&coffee_colour=FFDD00"></a>
+<a href="https://www.buymeacoffee.com/jamespeters"><img src="https://img.buymeacoffee.com/button-api/?text=Buy me a beer&emoji=🍺&slug=jamespeters&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000&coffee_colour=ffffff" /></a>
 
 Paper plugin that enhances chests and hoppers, with ChestLinks, Auto-Crafting and Hopper filters.
 
-> **This is the `v3` branch: a ground-up rewrite for Paper 26.x and Java 25.** v3 is a new major version and is
-> able to import v2 data and configuration once. Commands and permissions change in v3. The current stable plugin (v2)
-> lives on the [`2.x`](../../tree/2.x) branch. The design is in [docs/v3-rewrite-plan.md](docs/v3-rewrite-plan.md).
+> **The `v3` rewrite requires the latest stable build of Paper 26.3 and Java 25.** v3 can import v2 data and
+> configuration once. Commands and permissions change in v3. The current stable plugin (v2)
+> lives on the [`2.x`](../../tree/2.x) branch.
 
 ## Features
 
@@ -24,8 +24,9 @@ Paper plugin that enhances chests and hoppers, with ChestLinks, Auto-Crafting an
 
 - **Create a ChestLink:** place a wall sign on a chest or barrel and write `[ChestLink]` on the first line and a group
   name on the second (use `owner:group` to join someone else's group you have access to). The sign turns into a
-  floating label. Or rename a name tag to the group name in an anvil and right-click the block with it (by default one
-  tag is used up; see `linking.consume-name-tags`). Alternatively, look at the block and run `/cl add <group>`.
+  floating label and is returned outside creative by default (`linking.consume-signs: false`). Or rename a name tag to
+  the group name in an anvil and right-click the block with it (by default one tag is used up; see `linking.consume-name-tags`).
+  Alternatively, look at the block and run `/cl add <group>`.
 - **Create an AutoCrafter:** the same, with `[AutoCraft]` on a crafting table (or a named name tag). Right-click the table to set its recipe:
   click slots with items to place ghost copies (nothing is used up).
 - **Move a linked block:** break it with a Silk Touch tool. The item you get re-links wherever you place it.
@@ -50,7 +51,7 @@ Paper plugin that enhances chests and hoppers, with ChestLinks, Auto-Crafting an
 `<group>` is `name` for your own groups, or `owner:name` for someone else's group you can access. Names can have spaces;
 quote them in commands: `/cl open "Iron Ore"`, `/cl open "Steve:Iron Ore"`.
 
-See [the migration plan](docs/v2-migration-plan.md) for recovery and existing development database limits.
+See [docs/v2-migration.md](docs/v2-migration.md) for what the import does, unresolved worlds and how to roll back.
 
 ## Permissions
 
@@ -65,13 +66,16 @@ See [the migration plan](docs/v2-migration-plan.md) for recovery and existing de
 ## Configuration
 
 `plugins/ChestsPlusPlus/config.yml` controls features, displays, limits, the world blacklist, saving and the update
-checker; see the comments in the file. Messages use [MiniMessage](https://docs.papermc.io/adventure/minimessage/format):
+checker; see the comments in the file. Settings added by later versions are written into it on start-up and
+`/cpp reload`; comments you add yourself are not kept. Messages use [MiniMessage](https://docs.papermc.io/adventure/minimessage/format):
 copy keys from the bundled `messages.yml` into `plugins/ChestsPlusPlus/messages.yml` to change them. Data is stored in
 `plugins/ChestsPlusPlus/data.db` (SQLite).
 
 Notes:
-- Hopper filters rely on Paper's inventory move event. If a world sets `hopper.disable-move-event: true`, the plugin
-  logs a warning and filters don't apply there (ChestLink hoppers still work).
+- Filtered hoppers skip rejected items on both pushes and pulls. Paper handles transfer timing and which slots
+  a hopper can pull from in a furnace or brewing stand.
+- Setting `hopper.disable-move-event: true` in a world disables filtering of hopper transfers. The plugin logs a warning
+  and ChestLink hoppers still work.
 - Hopper minecarts don't interact with ChestLinks, and comparators read the (empty) physical chest.
 
 ## Building and testing

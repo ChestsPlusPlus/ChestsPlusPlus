@@ -1,6 +1,7 @@
 package com.jamesdpeters.chestsplusplus.testharness;
 
 import com.jamesdpeters.chestsplusplus.ChestsPlusPlus;
+import com.jamesdpeters.chestsplusplus.Components;
 import com.jamesdpeters.chestsplusplus.core.Services;
 import com.jamesdpeters.chestsplusplus.display.DisplayService;
 import com.jamesdpeters.chestsplusplus.link.GroupTypeHandler;
@@ -26,6 +27,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
@@ -44,13 +46,18 @@ import org.jspecify.annotations.Nullable;
 public final class ChestsPlusPlusTestHarness extends JavaPlugin {
 
     private final FakeLock lock = new FakeLock();
+    private final ItemWatch watch = new ItemWatch();
 
     @Override
     public void onEnable() {
         getServer().getPluginManager().registerEvents(lock, this);
+        getServer().getScheduler().runTaskTimer(this, watch, 1, 1);
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS,
                 event -> event.registrar().register(Commands.literal("cpptest").requires(ChestsPlusPlusTestHarness::isConsole)
                         .then(Commands.literal("ping").executes(c -> reply(c, "cpptest pong")))
+                        .then(Commands.literal("chunk")
+                                .then(Commands.argument("x", IntegerArgumentType.integer())
+                                        .then(Commands.argument("z", IntegerArgumentType.integer()).executes(this::chunk))))
                         .then(Commands.literal("plugin").executes(this::pluginState)).then(withGroupArgs(Commands.literal("group"), this::group))
                         .then(Commands.literal("displays").executes(this::displays)).then(Commands.literal("reset").executes(this::reset))
                         .then(Commands.literal("recipe")
@@ -78,6 +85,21 @@ public final class ChestsPlusPlusTestHarness extends JavaPlugin {
                                 .then(Commands.argument("x", IntegerArgumentType.integer())
                                         .then(Commands.argument("y", IntegerArgumentType.integer())
                                                 .then(Commands.argument("z", IntegerArgumentType.integer()).executes(this::lock)))))
+                        .then(Commands.literal("lock-checks")
+                                .then(Commands.argument("x", IntegerArgumentType.integer())
+                                        .then(Commands.argument("y", IntegerArgumentType.integer())
+                                                .then(Commands.argument("z", IntegerArgumentType.integer()).executes(this::lockChecks)))))
+                        .then(Commands.literal("watch")
+                                .then(Commands.argument("x", IntegerArgumentType.integer())
+                                        .then(Commands.argument("y", IntegerArgumentType.integer())
+                                                .then(Commands.argument("z", IntegerArgumentType.integer())
+                                                        .then(Commands.argument("material", StringArgumentType.greedyString())
+                                                                .executes(this::watch))))))
+                        .then(Commands.literal("seen")
+                                .then(Commands.argument("x", IntegerArgumentType.integer())
+                                        .then(Commands.argument("y", IntegerArgumentType.integer())
+                                                .then(Commands.argument("z", IntegerArgumentType.integer()).executes(this::seen)))))
+                        .then(Commands.literal("timed").then(Commands.argument("command", StringArgumentType.greedyString()).executes(this::timed)))
                         .then(Commands.literal("link")
                                 .then(Commands.argument("type", StringArgumentType.word()).then(Commands.argument("owner", StringArgumentType.word())
                                         .then(Commands.argument("name", StringArgumentType.word())
@@ -95,11 +117,23 @@ public final class ChestsPlusPlusTestHarness extends JavaPlugin {
         return root.then(Commands.argument("type", StringArgumentType.word()).then(Commands.argument("owner", StringArgumentType.word()).then(name)));
     }
 
+    private int chunk(CommandContext<CommandSourceStack> context) {
+        World world = Bukkit.getWorlds().getFirst();
+        int x = IntegerArgumentType.getInteger(context, "x");
+        int z = IntegerArgumentType.getInteger(context, "z");
+        if (!world.isChunkLoaded(x, z)) return reply(context, "cpptest chunk " + x + "," + z + " level=UNLOADED");
+        Chunk chunk = world.getChunkAt(x, z);
+        return reply(context, "cpptest chunk " + x + "," + z + " level=" + chunk.getLoadLevel() + " forced=" + chunk.isForceLoaded());
+    }
+
+    private Components components() {
+        Components components = JavaPlugin.getPlugin(ChestsPlusPlus.class).components();
+        if (components == null) throw new IllegalStateException("ChestsPlusPlus is not enabled");
+        return components;
+    }
+
     private Services services() {
-        ChestsPlusPlus plugin = JavaPlugin.getPlugin(ChestsPlusPlus.class);
-        Services services = plugin.services();
-        if (services == null) throw new IllegalStateException("ChestsPlusPlus is not enabled");
-        return services;
+        return components().services();
     }
 
     private int pluginState(CommandContext<CommandSourceStack> context) {
@@ -129,13 +163,12 @@ public final class ChestsPlusPlusTestHarness extends JavaPlugin {
             items = totals.toString();
         }
         return reply(context, "cpptest group " + group.name() + " nodes=" + services.nodes().count(group.id()) + " public=" + group.isPublic()
-                + " dirty=" + services.groupStore().isDirty(group) + " items=" + items);
+                + " dirty=" + components().storage().groupStore().isDirty(group) + " items=" + items);
     }
 
     /** {@code cpptest displays} → counts of our display entities (by PDC marker) vs tracked displays. */
     private int displays(CommandContext<CommandSourceStack> context) {
-        Services services = services();
-        DisplayService displays = services.get(DisplayService.class);
+        DisplayService displays = components().features().displays();
         int entities = 0;
         for (World world : Bukkit.getWorlds()) {
             for (Display display : world.getEntitiesByClass(Display.class)) if (displays.isOurs(display)) entities++;
@@ -149,12 +182,10 @@ public final class ChestsPlusPlusTestHarness extends JavaPlugin {
         GroupType type = type(context);
         UUID owner = owner(context);
         String name = StringArgumentType.getString(context, "name");
-        World world = Bukkit.getWorlds().getFirst();
-        Block block = world.getBlockAt(IntegerArgumentType.getInteger(context, "x"), IntegerArgumentType.getInteger(context, "y"),
-                IntegerArgumentType.getInteger(context, "z"));
-        LinkService links = services.get(LinkService.class);
-        GroupTypeHandler handler = links.handler(type);
-        if (handler == null || !handler.isValidBlock(block)) {
+        Block block = block(context);
+        LinkService links = components().features().links();
+        GroupTypeHandler<?> handler = components().features().handlers().of(type);
+        if (!handler.isValidBlock(block)) {
             return reply(context, "cpptest link failed: " + block.getType() + " is not valid for " + type);
         }
         StorageGroup group = services.groups().find(type, owner, name);
@@ -183,7 +214,7 @@ public final class ChestsPlusPlusTestHarness extends JavaPlugin {
             org.bukkit.Material material = org.bukkit.Material.matchMaterial(parts[i].trim());
             matrix[i] = material == null ? null : org.bukkit.inventory.ItemStack.of(material);
         }
-        var result = services.get(com.jamesdpeters.chestsplusplus.autocraft.AutoCraftService.class).setMatrix(craft, matrix, null);
+        var result = components().features().autoCraft().recipes().setMatrix(craft, matrix, null);
         return reply(context, "cpptest recipe result=" + (result == null ? "none" : result.getType() + "x" + result.getAmount()));
     }
 
@@ -210,13 +241,13 @@ public final class ChestsPlusPlusTestHarness extends JavaPlugin {
             }
             matrix[i] = part.equals("-") ? null : Bukkit.getItemFactory().createItemStack(part);
         }
-        var autoCraft = services.get(com.jamesdpeters.chestsplusplus.autocraft.AutoCraftService.class);
-        var result = autoCraft.setMatrix(craft, matrix, null);
-        for (int i = 0; i < 9; i++) if (matches[i] != null) autoCraft.setMatch(craft, i, matches[i]);
+        var recipes = components().features().autoCraft().recipes();
+        var result = recipes.setMatrix(craft, matrix, null);
+        for (int i = 0; i < 9; i++) if (matches[i] != null) recipes.setMatch(craft, i, matches[i]);
         List<String> effective = new ArrayList<>();
         SlotMatch[] stored = craft.matches();
         for (int i = 0; i < 9; i++) {
-            if (matrix[i] != null) effective.add(i + "=" + stored[i].effective(autoCraft.hasRecipeChoice(craft, i)));
+            if (matrix[i] != null) effective.add(i + "=" + stored[i].effective(recipes.hasRecipeChoice(craft, i)));
         }
         var recipe = craft.recipeKey() == null ? null : Bukkit.getRecipe(craft.recipeKey());
         return reply(context, "cpptest recipe result=" + (result == null ? "none" : result.getType() + "x" + result.getAmount()) + " key="
@@ -225,8 +256,7 @@ public final class ChestsPlusPlusTestHarness extends JavaPlugin {
 
     /** {@code cpptest items <x> <y> <z>} → every non-empty slot of the container as {@code slot:id[components]xcount}. */
     private int items(CommandContext<CommandSourceStack> context) {
-        Block block = Bukkit.getWorlds().getFirst().getBlockAt(IntegerArgumentType.getInteger(context, "x"),
-                IntegerArgumentType.getInteger(context, "y"), IntegerArgumentType.getInteger(context, "z"));
+        Block block = block(context);
         if (!(block.getState(false) instanceof org.bukkit.block.Container container)) return reply(context, "cpptest items not a container");
         List<String> slots = new ArrayList<>();
         org.bukkit.inventory.ItemStack[] contents = container.getInventory().getContents();
@@ -240,31 +270,63 @@ public final class ChestsPlusPlusTestHarness extends JavaPlugin {
 
     /** Fixture: {@code cpptest filter <x> <y> <z> <allow|deny> <material>} sets one TYPE filter on a hopper. */
     private int filter(CommandContext<CommandSourceStack> context) {
-        Services services = services();
-        Block block = Bukkit.getWorlds().getFirst().getBlockAt(IntegerArgumentType.getInteger(context, "x"),
-                IntegerArgumentType.getInteger(context, "y"), IntegerArgumentType.getInteger(context, "z"));
+        Block block = block(context);
         org.bukkit.Material material = org.bukkit.Material.matchMaterial(StringArgumentType.getString(context, "material"));
         if (material == null) return reply(context, "cpptest filter failed: unknown material");
         var mode = com.jamesdpeters.chestsplusplus.filter.HopperFilter.Mode
                 .valueOf(StringArgumentType.getString(context, "mode").toUpperCase(Locale.ROOT));
-        var filters = services.get(com.jamesdpeters.chestsplusplus.filter.FilterService.class);
+        var filters = components().features().filters();
         filters.write(block, List.of(new com.jamesdpeters.chestsplusplus.filter.HopperFilter(org.bukkit.inventory.ItemStack.of(material), mode,
                 com.jamesdpeters.chestsplusplus.filter.HopperFilter.Match.TYPE)));
-        return reply(context, "cpptest filter ok indexed=" + (filters.get(block) != null));
+        return reply(context, "cpptest filter ok indexed=" + (filters.index().get(block) != null));
     }
 
     /** Fixture: {@code cpptest lock <x> <y> <z>} locks a container against hopper moves, like a lock plugin would. */
     private int lock(CommandContext<CommandSourceStack> context) {
-        lock.lock(Bukkit.getWorlds().getFirst().getBlockAt(IntegerArgumentType.getInteger(context, "x"), IntegerArgumentType.getInteger(context, "y"),
-                IntegerArgumentType.getInteger(context, "z")));
+        lock.lock(block(context));
         return reply(context, "cpptest lock ok");
     }
 
-    /** Fixture: removes every group (contents are discarded, not dropped) and every lock. */
+    private int lockChecks(CommandContext<CommandSourceStack> context) {
+        Block block = block(context);
+        return reply(context, "cpptest lock-checks golem-refusals=" + lock.golemRefusals(block));
+    }
+
+    /** {@code cpptest watch <x> <y> <z> <material>} starts recording the tick {@code material} first shows up in that container. */
+    private int watch(CommandContext<CommandSourceStack> context) {
+        org.bukkit.Material material = org.bukkit.Material.matchMaterial(StringArgumentType.getString(context, "material"));
+        if (material == null) return reply(context, "cpptest watch failed: unknown material");
+        watch.watch(block(context), material);
+        return reply(context, "cpptest watch ok");
+    }
+
+    /** {@code cpptest seen <x> <y> <z>} → {@code cpptest seen tick=<game tick>}, or {@code cpptest seen pending}. */
+    private int seen(CommandContext<CommandSourceStack> context) {
+        Long tick = watch.seen(block(context));
+        return reply(context, "cpptest seen " + (tick == null ? "pending" : "tick=" + tick));
+    }
+
+    /**
+     * {@code cpptest timed <command>} runs the command and adds {@code cpptest timed tick=<game tick>}: at high tick rates, a separate
+     * query over RCON would land ticks later.
+     */
+    private int timed(CommandContext<CommandSourceStack> context) {
+        long tick = Bukkit.getWorlds().getFirst().getGameTime();
+        boolean ran = Bukkit.dispatchCommand(context.getSource().getSender(), StringArgumentType.getString(context, "command"));
+        return reply(context, "cpptest timed tick=" + tick + " ran=" + ran);
+    }
+
+    private static Block block(CommandContext<CommandSourceStack> context) {
+        return Bukkit.getWorlds().getFirst().getBlockAt(IntegerArgumentType.getInteger(context, "x"), IntegerArgumentType.getInteger(context, "y"),
+                IntegerArgumentType.getInteger(context, "z"));
+    }
+
+    /** Fixture: removes every group (contents are discarded, not dropped), every lock and every watch. */
     private int reset(CommandContext<CommandSourceStack> context) {
         lock.clear();
+        watch.clear();
         Services services = services();
-        LinkService links = services.get(LinkService.class);
+        LinkService links = components().features().links();
         List<StorageGroup> all = new ArrayList<>(services.groups().all());
         for (StorageGroup group : all) {
             if (group instanceof ChestLinkGroup chest) chest.inventory().clear();

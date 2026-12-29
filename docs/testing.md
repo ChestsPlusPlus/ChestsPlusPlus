@@ -1,32 +1,49 @@
 # Testing ChestsPlusPlus v3
 
-Three automated layers run in CI (plan §10). This page lists what they cover and the **manual checklist** for what
+Three automated layers run in CI. This page lists what they cover and the **manual checklist** for what
 they can't.
 
 | Layer | Command | Covers |
 |---|---|---|
-| Unit | `./gradlew unitTest` | `BlockPos`, `Settings`, `Messages`, model indexes, access/trust, SQLite repository and migrations, display layout, item grouping, versions, command tree guard |
-| MockBukkit | `./gradlew integrationTest` | Plugin lifecycle, persistence round trips, linking (signs, silk touch, limits, blacklist, access), breaking/explosions, hopper substitution, displays (item only), sorting, all commands, the icon grid, filters (semantics, PDC, enforcement, stall avoidance, editor), AutoCraft (planner, crafting, ChestLink inputs, scheduling and wake-ups, editor) |
-| E2E (Plugwright) | `./gradlew e2e -Pchestsplusplus.acceptMinecraftEula=true` | Real hopper transfers through a ChestLink, display entities, `/cl list`, `/cl open`, `/cpp help`, a real filtered hopper behind a rejected slot, real torch crafting, crafting on the next tick after a recipe, input or output change, the powered/unpowered crafter rule, and hoppers and AutoCrafters refused by a locked ChestLink exactly as by a locked vanilla chest (via a stand-in lock plugin) on Paper 26.3 |
+| Unit | `./gradlew unitTest` | Architecture rules (`ArchitectureTest`), `BlockPos`, `Settings`, `Messages`, model indexes, access/trust, SQLite repository and migrations, display layout, item grouping, versions, command tree guard |
+| MockBukkit | `./gradlew integrationTest` | Plugin lifecycle, persistence round trips, linking (signs, silk touch, limits, blacklist, access), breaking/explosions, hopper substitution, displays (item only), sorting, all commands, the icon grid, filters (semantics, PDC, source slot selection, other plugins' restrictions, move and pickup checks, editor), AutoCraft (planner, crafting, ChestLink inputs, scheduling and wake-ups, editor) |
+| E2E (Plugwright) | `./gradlew e2e -Pchestsplusplus.acceptMinecraftEula=true` | Real hopper transfers through a ChestLink, display entities, `/cl list`, `/cl open`, `/cpp help`, filtered pushes and pulls past rejected slots, furnace and brewing stand extraction rules, real torch crafting, crafting on the next tick after a recipe, input or output change, the powered/unpowered crafter rule, and hoppers, AutoCrafters and copper golems refused by a locked ChestLink exactly as by a locked vanilla chest (via a stand-in lock plugin) on Paper 26.3 |
 
 Performance against v2 is measured separately; see [benchmarking.md](benchmarking.md).
+
+MockBukkit tests extend `PluginTestBase`, which tags them `integration` and gives them a fresh server per test. `tileWorld(name)`
+adds a world whose chunks list the tile entities the test placed, with chunk (0, 0) loaded. Large test classes group their tests
+in `@Nested` classes, which share the outer class's fixture and helpers and inherit its tag.
+
+E2E bots spawn at (1024, -60, 1024), away from the fixtures, so their temporary player chunk tickets don't overlap the fixture chunks.
+Setup force-loads the hopper and crafter fixture chunks and waits for `ENTITY_TICKING` before connecting bots or raising the tick rate.
+A force-load ticket alone does not mean the chunk's neighbours have finished loading; chunk loading takes real time and can outlast
+a short tick deadline at 1000 TPS. The AutoCraft wake-up test builds both fixtures before starting either backoff clock.
 
 Known automation limits:
 - **MockBukkit** doesn't implement `TextDisplay#setBillboard`, redstone power, recipe matching or `PluginBootstrap`.
   `FailOnUnimplemented` turns any such gap into a test failure, so nothing is silently skipped.
-- **E2E bots** (Mineflayer 26.1 via ViaBackwards) are kicked after about 3 s or on any movement (spike S6). E2E sets
-  the world up over RCON with the never-shipped `/cpptest` harness and keeps bot interactions short. Dialogs can't be
+- **E2E bots** (Mineflayer 26.1 via ViaBackwards) can't move: the server rejects their movement packets, so the `still-bots`
+  plugin stops them sending any. E2E sets the world up over RCON with the never-shipped `/cpptest` harness. Dialogs can't be
   driven by bots at all.
+- **E2E runs at 1000 ticks a second** (`-Pchestsplusplus.e2eTickRate`; the server reaches what the machine allows and logs it).
+  Specs count game ticks, never milliseconds (`waitTicks`, `expectWithinTicks`), and timing checks use ticks the harness records on
+  the server (`cpptest watch`/`seen`, `cpptest timed`). Set a fixture up before whatever sets it in motion: hoppers move items
+  between two RCON commands.
+- **Copper golem fixtures** enclose each site and force-load the whole arena: a golem crossing into an adjacent chunk can stop
+  ticking even though that chunk is loaded. Locks are installed before spawning, and refusal counters verify that each protected
+  golem actually searched. Failed assertions capture diagnostics before removing the golems, groups and site tickets.
 
 ## Manual checklist
 
 Run each item on a native 26.3 client against `./gradlew runServer` (or the server you're testing).
 
 ### Linking and displays
-- [ ] A `[ChestLink]` sign on a chest, a barrel and a copper chest creates the group. The sign disappears and the
-      item display plus label appear on the sign's face.
-- [ ] Display orientation is correct on all four faces for chests, barrels and crafting tables (spike S4: row A/B
-      decides `DisplayLayout.ITEM_YAW_OFFSET`).
+- [ ] A `[ChestLink]` sign on a chest, a barrel and a copper chest creates the group. The sign disappears, goes back
+      into your inventory (not in creative), and the item display plus label appear on the sign's face. With
+      `linking.consume-signs: true`, the sign is used up. A full inventory drops the returned sign at your feet.
+- [ ] Display orientation is correct on all four faces for chests, barrels and crafting tables (this is what
+      `DisplayLayout.ITEM_YAW_OFFSET` is tuned against).
 - [ ] Displays are readable at about 16 blocks and at night, and disappear and reappear with chunk unload/load.
 - [ ] `/cl add <group>` while looking at a chest links it; it's refused in a protected region (WorldGuard or
       GriefPrevention).
@@ -43,7 +60,7 @@ Run each item on a native 26.3 client against `./gradlew runServer` (or the serv
       linked chest. The linked blocks' own containers stay empty, a golem holding an item the group doesn't have walks past it, and
       `features.copper-golems: false` makes golems ignore linked blocks.
 
-### Menus (spike S3)
+### Menus
 - [ ] Hub search, paging, the group dialog (rename, public, sort mode, save), members, trust, and remove with
       confirmation.
 - [ ] Every dialog button works once (single use) and expires after 10 minutes; no errors in the console.
@@ -72,7 +89,7 @@ Run each item on a native 26.3 client against `./gradlew runServer` (or the serv
 ## v2 upgrade
 
 A flat world built by ChestsPlusPlus v2 on Paper 1.21.7, with every upgrade case laid out south of spawn, then run on v3. See
-[v2-migration-plan.md](v2-migration-plan.md) §8.1 for how it's built.
+[v2-migration.md](v2-migration.md#upgrade-test-bed) for how it's built.
 
 ```bash
 ./gradlew v2UpgradeFixture -Pchestsplusplus.acceptMinecraftEula=true -Pchestsplusplus.testPlayer=<your name>

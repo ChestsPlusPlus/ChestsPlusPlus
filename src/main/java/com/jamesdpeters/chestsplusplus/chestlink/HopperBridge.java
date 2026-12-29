@@ -3,8 +3,10 @@ package com.jamesdpeters.chestsplusplus.chestlink;
 import com.jamesdpeters.chestsplusplus.core.BlockPos;
 import com.jamesdpeters.chestsplusplus.core.Holders;
 import com.jamesdpeters.chestsplusplus.core.Services;
+import com.jamesdpeters.chestsplusplus.core.scheduler.MainThread;
 import com.jamesdpeters.chestsplusplus.link.SyntheticMoveEvent;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
+import com.jamesdpeters.chestsplusplus.persistence.GroupStore;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -24,7 +26,6 @@ import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.plugin.Plugin;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -36,17 +37,27 @@ import org.jspecify.annotations.Nullable;
 @RequiredArgsConstructor
 public final class HopperBridge implements Listener {
 
-    private final Plugin plugin;
+    private final MainThread mainThread;
     private final Services services;
+    private final GroupStore groupStore;
     private final ChestLinkService chestLinks;
     /** Linked blocks a crafter pushed into this tick, absorbed together on the next. */
     private final Set<BlockPos> pendingAbsorbs = new HashSet<>();
 
+    /** While ChestLinks are disabled the hopper finds no container at all, so nothing reaches the linked block's empty one. */
     @EventHandler(priority = EventPriority.NORMAL)
     void onSearch(HopperInventorySearchEvent event) {
         if (!(services.groupAt(event.getSearchBlock()) instanceof ChestLinkGroup group)) return;
+        if (!enabled()) {
+            event.setInventory(null);
+            return;
+        }
         event.setInventory(group.inventory());
-        services.groupStore().touch(group);
+        groupStore.touch(group);
+    }
+
+    private boolean enabled() {
+        return services.settings().features().chestlinks();
     }
 
     /**
@@ -64,7 +75,7 @@ public final class HopperBridge implements Listener {
         if (fromLink == intoLink) return;
         Inventory linked = fromLink ? linkedContainer(source, pulledFrom(destination)) : linkedContainer(destination, pushedInto(source));
         if (linked == null) return;
-        if (!SyntheticMoveEvent.allows(fromLink ? linked : source, event.getItem(), intoLink ? linked : destination)) event.setCancelled(true);
+        if (!SyntheticMoveEvent.allowsRelayed(fromLink ? linked : source, event.getItem(), intoLink ? linked : destination)) event.setCancelled(true);
     }
 
     /** The block a hopper (or hopper minecart) pulls from: the one above it. */
@@ -87,7 +98,10 @@ public final class HopperBridge implements Listener {
         return Holders.containerAt(block);
     }
 
-    /** Droppers and crafters don't fire the search event, so what they push into a linked block is redirected here. */
+    /**
+     * Droppers and crafters don't fire the search event, so what they push into a linked block is redirected here. While ChestLinks are
+     * disabled the push is refused: a dropper keeps its item and a crafter ejects its result into the world, as vanilla does.
+     */
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     void onBlockPush(InventoryMoveItemEvent event) {
         if (event instanceof SyntheticMoveEvent) return;
@@ -95,7 +109,8 @@ public final class HopperBridge implements Listener {
         if (!(source instanceof Dropper) && !(source instanceof Crafter)) return;
         Block destination = destinationBlock(event);
         if (destination == null || !(services.groupAt(destination) instanceof ChestLinkGroup group)) return;
-        if (source instanceof Crafter) absorbNextTick(destination);
+        if (!enabled()) event.setCancelled(true);
+        else if (source instanceof Crafter) absorbNextTick(destination);
         else pushFromDropper(event, group);
     }
 
@@ -117,7 +132,7 @@ public final class HopperBridge implements Listener {
         int moved = moving.getAmount() - notMoved;
         if (moved <= 0) return;
         event.getSource().removeItem(moving.asQuantity(moved));
-        services.groupStore().markDirty(group);
+        chestLinks.changed(group);
     }
 
     /**
@@ -126,7 +141,7 @@ public final class HopperBridge implements Listener {
      */
     private void absorbNextTick(Block block) {
         if (pendingAbsorbs.add(BlockPos.of(block)) && pendingAbsorbs.size() == 1) {
-            plugin.getServer().getScheduler().runTask(plugin, this::absorbPending);
+            mainThread.nextTick(this::absorbPending);
         }
     }
 

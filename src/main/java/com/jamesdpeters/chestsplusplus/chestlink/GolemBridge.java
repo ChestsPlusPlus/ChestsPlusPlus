@@ -1,16 +1,18 @@
 package com.jamesdpeters.chestsplusplus.chestlink;
 
+import com.jamesdpeters.chestsplusplus.core.Items;
+import com.jamesdpeters.chestsplusplus.core.PaperApi;
 import com.jamesdpeters.chestsplusplus.core.Services;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
 import io.papermc.paper.event.entity.ItemTransportingEntityValidateTargetEvent;
-import java.util.Comparator;
 import java.util.Map;
+import java.util.WeakHashMap;
 import lombok.RequiredArgsConstructor;
 import org.bukkit.GameEvent;
-import org.bukkit.Location;
 import org.bukkit.block.Block;
 import org.bukkit.entity.CopperGolem;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.world.GenericGameEvent;
 import org.bukkit.inventory.EntityEquipment;
@@ -33,14 +35,17 @@ public final class GolemBridge implements Listener {
 
     private final Services services;
     private final ChestLinkService chestLinks;
+    /** The linked block each golem last chose as its target. Weak keys, since golems unload without telling us. */
+    private final Map<CopperGolem, Block> targets = new WeakHashMap<>();
 
     private boolean enabled() {
-        return services.settings().features().copperGolems();
+        var features = services.settings().features();
+        return features.copperGolems() && features.chestlinks();
     }
 
     /**
      * Paper fires this several times per tick per searching golem, so non-linked blocks cost one hash lookup. Applies vanilla's rules to
-     * the group rather than the empty container, and turns golems away entirely when the feature is off so nothing lands in it. Only
+     * the group rather than the empty container, and turns golems away entirely when golems or ChestLinks are off so nothing lands in it. Only
      * ever narrows: the event starts allowed, so a refusal here came from another plugin, such as a lock on the linked block.
      */
     @EventHandler
@@ -55,8 +60,26 @@ public final class GolemBridge implements Listener {
     }
 
     /**
-     * Chests delay their open and close callbacks, so these arrive without the golem, in the tick it starts or finishes interacting.
-     * This fires for every game event, footsteps included, so the type checks come first.
+     * Records each golem's chosen target, since older Paper builds omit the opener. A golem only validates a
+     * block nearer than its best so far, so its last allowed block is the one it heads for. Same hot path as {@link #onValidate}.
+     */
+    @EventHandler(priority = EventPriority.MONITOR)
+    void onValidated(ItemTransportingEntityValidateTargetEvent event) {
+        if (!(event.getEntity() instanceof CopperGolem golem)) return;
+        if (!event.isAllowed()) {
+            targets.remove(golem, event.getBlock());
+            return;
+        }
+        if (services.groupAt(event.getBlock()) instanceof ChestLinkGroup) {
+            targets.put(golem, event.getBlock());
+        } else {
+            targets.remove(golem);
+        }
+    }
+
+    /**
+     * Paper 26.3 build 195 made opening synchronous: the golem is known but sets its interaction state after the event.
+     * Earlier builds send a delayed event without the opener, by which time the state is already set.
      */
     @EventHandler
     void onGameEvent(GenericGameEvent event) {
@@ -67,10 +90,17 @@ public final class GolemBridge implements Listener {
         if (!(services.groupAt(block) instanceof ChestLinkGroup group) || !enabled()) return;
         if (!open) {
             chestLinks.absorbPhysicalContents(group, block);
-            return;
+        } else if (event.getEntity() instanceof CopperGolem golem) {
+            if (block.equals(targets.get(golem))) services.mainThread().nextTick(() -> {
+                if (golem.isValid() && enabled() && services.groupAt(block) == group && targets.remove(golem, block)) transfer(group, golem);
+            });
+        } else if (event.getEntity() == null) {
+            CopperGolem golem = interactingGolem(block);
+            if (golem != null) transfer(group, golem);
         }
-        CopperGolem golem = interactingGolem(block);
-        if (golem == null) return;
+    }
+
+    private void transfer(ChestLinkGroup group, CopperGolem golem) {
         switch (golem.getGolemState()) {
             case GETTING_NO_ITEM -> handOut(group, golem.getEquipment());
             case DROPPING_ITEM, DROPPING_NO_ITEM -> takeIn(group, golem.getEquipment());
@@ -78,13 +108,16 @@ public final class GolemBridge implements Listener {
         }
     }
 
-    private static @Nullable CopperGolem interactingGolem(Block block) {
-        Location center = block.getLocation().toCenterLocation();
-        return block.getWorld()
-                .getNearbyEntitiesByType(CopperGolem.class, center, REACH, golem -> golem.getGolemState() != CopperGolem.State.IDLE)
+    /** The golem that chose this block, if it's now interacting with it. Nearness alone could pick a golem working the next chest. */
+    private @Nullable CopperGolem interactingGolem(Block block) {
+        CopperGolem golem = block.getWorld()
+                .getNearbyEntitiesByType(CopperGolem.class, block.getLocation().toCenterLocation(), REACH,
+                        nearby -> nearby.getGolemState() != CopperGolem.State.IDLE && block.equals(targets.get(nearby)))
                 .stream()
-                .min(Comparator.comparingDouble(golem -> golem.getLocation().distanceSquared(center)))
+                .findFirst()
                 .orElse(null);
+        if (golem != null) targets.remove(golem);
+        return golem;
     }
 
     /** Hands an empty-handed golem up to a load of the group's first stack. */
@@ -93,7 +126,7 @@ public final class GolemBridge implements Listener {
         Inventory inventory = group.inventory();
         for (int slot = 0; slot < inventory.getSize(); slot++) {
             ItemStack stack = inventory.getItem(slot);
-            if (stack == null || stack.isEmpty()) continue;
+            if (!Items.present(stack)) continue;
             int amount = Math.min(LOAD, stack.getAmount());
             equipment.setItemInMainHand(stack.asQuantity(amount));
             inventory.setItem(slot, stack.getAmount() == amount ? null : stack.asQuantity(stack.getAmount() - amount));
@@ -116,8 +149,8 @@ public final class GolemBridge implements Listener {
         if (inventory.isEmpty()) return true;
         boolean similar = false;
         boolean room = false;
-        for (ItemStack stack : inventory.getContents()) {
-            if (stack == null || stack.isEmpty()) {
+        for (ItemStack stack : PaperApi.contents(inventory)) {
+            if (!Items.present(stack)) {
                 room = true;
             } else if (stack.isSimilar(held)) {
                 similar = true;

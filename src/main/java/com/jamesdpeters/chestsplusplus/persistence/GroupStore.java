@@ -3,6 +3,7 @@ package com.jamesdpeters.chestsplusplus.persistence;
 import static java.util.stream.Collectors.groupingBy;
 
 import com.jamesdpeters.chestsplusplus.core.BlockPos;
+import com.jamesdpeters.chestsplusplus.core.PaperApi;
 import com.jamesdpeters.chestsplusplus.model.AutoCraftGroup;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
 import com.jamesdpeters.chestsplusplus.model.GroupRegistry;
@@ -14,6 +15,7 @@ import com.jamesdpeters.chestsplusplus.model.SortMode;
 import com.jamesdpeters.chestsplusplus.model.StorageGroup;
 import com.jamesdpeters.chestsplusplus.persistence.GroupStore.GroupSnapshot;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -22,8 +24,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.stream.Collectors;
+import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import org.bukkit.NamespacedKey;
 import org.bukkit.block.BlockFace;
@@ -34,7 +36,7 @@ import org.jspecify.annotations.Nullable;
 
 /** Groups: a {@code groups} row each (with a ChestLink's inventory or an AutoCraft recipe), plus their members and nodes. */
 @RequiredArgsConstructor
-public final class GroupStore implements Store<Long, GroupSnapshot> {
+public final class GroupStore implements TrackedStore<Long, GroupSnapshot> {
 
     /**
      * {@code items} is a ChestLink's inventory or an AutoCraft matrix; {@code matches} is an AutoCraft's comma-separated
@@ -56,8 +58,9 @@ public final class GroupStore implements Store<Long, GroupSnapshot> {
     private static final RecordTable<GroupRow> GROUPS = new RecordTable<>(GroupRow.class, "groups", "id");
     private static final RecordTable<MemberRow> MEMBERS = new RecordTable<>(MemberRow.class, "group_members", "group_id", "member");
     private static final RecordTable<NodeRow> NODES = new RecordTable<>(NodeRow.class, "nodes", "world", "x", "y", "z");
+    private static final String ID_KIND = "groups";
 
-    private final Persistence persistence;
+    @Getter private final Persistence persistence;
     private final GroupRegistry groups;
     private final NodeIndex nodes;
     /** Called for each loaded group once it is registered and its nodes indexed (e.g. to create ChestLink inventories). */
@@ -71,11 +74,11 @@ public final class GroupStore implements Store<Long, GroupSnapshot> {
     private final Map<Long, @Nullable ItemStack @Nullable []> written = new HashMap<>();
 
     public void markDirty(StorageGroup group) {
-        persistence.markDirty(this, group.id());
+        markDirty(group.id());
     }
 
     public boolean isDirty(StorageGroup group) {
-        return persistence.isDirty(this, group.id());
+        return isDirty(group.id());
     }
 
     /**
@@ -103,26 +106,27 @@ public final class GroupStore implements Store<Long, GroupSnapshot> {
             written.remove(id);
             return null;
         }
-        // Its own copy, since the snapshot's items are serialised on the I/O thread while later flushes compare against these.
-        if (group instanceof ChestLinkGroup chest && written.containsKey(id)) written.put(id, contents(chest));
+        GroupRow row = row(group);
+        // Keeps the snapshot's clones rather than cloning again: the I/O thread serialises them and later flushes compare against them, and
+        // neither modifies them.
+        if (group instanceof ChestLinkGroup && written.containsKey(id)) written.put(id, row.items());
         List<MemberRow> members = group.members().stream().map(member -> new MemberRow(id, member)).toList();
         List<NodeRow> nodeRows = nodes.nodesOf(id).stream().map(GroupStore::row).toList();
-        return new GroupSnapshot(row(group), members, nodeRows);
+        return new GroupSnapshot(row, members, nodeRows);
     }
 
     @Override
     public void write(Handle handle, List<GroupSnapshot> snapshots) {
-        List<Long> ids = snapshots.stream().map(snapshot -> snapshot.group().id()).toList();
         GROUPS.upsert(handle, snapshots.stream().map(GroupSnapshot::group).toList());
-        // Every group's old rows go before any new ones are written, so a node that moved between two groups here ends up in its new one.
-        MEMBERS.replaceFor(handle, "group_id", ids, children(snapshots, GroupSnapshot::members));
-        NODES.replaceFor(handle, "group_id", ids, children(snapshots, GroupSnapshot::nodes));
+        MEMBERS.replaceFor(handle, "group_id", snapshots, snapshot -> snapshot.group().id(), GroupSnapshot::members);
+        NODES.replaceFor(handle, "group_id", snapshots, snapshot -> snapshot.group().id(), GroupSnapshot::nodes);
     }
 
     /** Members and nodes go with the group (ON DELETE CASCADE). */
     @Override
     public void delete(Handle handle, List<Long> ids) {
-        GROUPS.deleteWhere(handle, "id", ids);
+        GROUPS.deleteKeys(handle, ids);
+        retireIds(handle, ids);
     }
 
     @Override
@@ -134,6 +138,7 @@ public final class GroupStore implements Store<Long, GroupSnapshot> {
         for (GroupRow row : GROUPS.all(handle)) {
             register(new GroupSnapshot(row, members.getOrDefault(row.id(), List.of()), nodeRows.getOrDefault(row.id(), List.of())));
         }
+        groups.reserveThrough(highestRetiredId(handle));
     }
 
     /** Registers a group built outside the store (an import) exactly as if it had been loaded, and saves it. */
@@ -146,11 +151,28 @@ public final class GroupStore implements Store<Long, GroupSnapshot> {
     private StorageGroup register(GroupSnapshot snapshot) {
         GroupRow row = snapshot.group();
         StorageGroup group = group(row);
-        groups.add(group);
+        // Built in full before it is added, so the registry tells no listeners.
         snapshot.members().forEach(member -> groups.addMember(group, member.member()));
+        groups.add(group);
         snapshot.nodes().forEach(node -> nodes.put(node(node)));
         attach.accept(new LoadedGroup(group, row.items()));
         return group;
+    }
+
+    /**
+     * Silk-touch link items name a group by id alone, so a deleted group's id must never pass to a new group. Recording it here also covers
+     * a group created and deleted between two flushes, which was never written. Groups still stored raise the next id on load.
+     */
+    private static void retireIds(Handle handle, Collection<Long> deleted) {
+        deleted.stream().mapToLong(Long::longValue).max().ifPresent(highest -> handle
+                .createUpdate("INSERT INTO id_high_water (kind, id) VALUES (:kind, :id) ON CONFLICT (kind) DO UPDATE SET id = max(id, excluded.id)")
+                .bind("kind", ID_KIND)
+                .bind("id", highest)
+                .execute());
+    }
+
+    private static long highestRetiredId(Handle handle) {
+        return handle.createQuery("SELECT id FROM id_high_water WHERE kind = :kind").bind("kind", ID_KIND).mapTo(long.class).findOne().orElse(0L);
     }
 
     private static GroupRow row(StorageGroup group) {
@@ -185,7 +207,7 @@ public final class GroupStore implements Store<Long, GroupSnapshot> {
     /** Clones every slot: {@code getContents()} returns live mirrors, and the items are serialised later on the I/O thread. */
     private static @Nullable ItemStack @Nullable [] contents(ChestLinkGroup chest) {
         if (!chest.hasInventory()) return null;
-        @Nullable ItemStack[] items = chest.inventory().getContents();
+        @Nullable ItemStack[] items = PaperApi.contents(chest.inventory());
         for (int i = 0; i < items.length; i++) {
             ItemStack item = items[i];
             if (item != null) items[i] = item.clone();
@@ -206,11 +228,11 @@ public final class GroupStore implements Store<Long, GroupSnapshot> {
     }
 
     /** Builds the group without registering it; the AutoCraft result is re-resolved against the live recipes by the attach callback. */
-    private static StorageGroup group(GroupRow row) {
+    private StorageGroup group(GroupRow row) {
         StorageGroup group = switch (row.type()) {
             case CHESTLINK -> {
                 ChestLinkGroup chest = new ChestLinkGroup(row.id(), row.owner(), row.name(), row.createdAt());
-                chest.setSortMode(row.sortMode() == null ? SortMode.OFF : row.sortMode());
+                groups.setSortMode(chest, row.sortMode() == null ? SortMode.OFF : row.sortMode());
                 yield chest;
             }
             case AUTOCRAFT -> {
@@ -220,8 +242,8 @@ public final class GroupStore implements Store<Long, GroupSnapshot> {
                 yield craft;
             }
         };
-        group.setPublic(row.isPublic());
-        group.setV2Source(row.v2Source());
+        groups.setPublic(group, row.isPublic());
+        groups.setV2Source(group, row.v2Source());
         return group;
     }
 
@@ -229,10 +251,6 @@ public final class GroupStore implements Store<Long, GroupSnapshot> {
         @Nullable ItemStack[] matrix = new ItemStack[9];
         if (stored != null) System.arraycopy(stored, 0, matrix, 0, Math.min(9, stored.length));
         return matrix;
-    }
-
-    private static <T, C> List<C> children(List<T> parents, Function<T, List<C>> children) {
-        return parents.stream().flatMap(parent -> children.apply(parent).stream()).toList();
     }
 
     /** Reads an enum by name, falling back instead of failing on an unknown or missing value. */

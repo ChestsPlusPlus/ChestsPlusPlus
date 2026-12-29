@@ -1,17 +1,16 @@
 package com.jamesdpeters.chestsplusplus.link;
 
-import com.jamesdpeters.chestsplusplus.ChestsPlusPlus;
 import com.jamesdpeters.chestsplusplus.core.Holders;
 import com.jamesdpeters.chestsplusplus.core.Services;
 import com.jamesdpeters.chestsplusplus.display.DisplayService;
+import com.jamesdpeters.chestsplusplus.message.GroupMessage;
 import com.jamesdpeters.chestsplusplus.message.Message;
 import com.jamesdpeters.chestsplusplus.message.Messages;
+import com.jamesdpeters.chestsplusplus.message.Refusal;
 import com.jamesdpeters.chestsplusplus.model.Node;
 import com.jamesdpeters.chestsplusplus.model.StorageGroup;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.bukkit.Chunk;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.block.Block;
@@ -40,17 +39,28 @@ import org.jspecify.annotations.Nullable;
  * burning, entity block changes, double-chest prevention, link-item placement and chunk load/unload. All lookups are
  * index lookups.
  */
-@Slf4j(topic = ChestsPlusPlus.NAME)
 @RequiredArgsConstructor
 public final class NodeListener implements Listener {
 
     private final Services services;
     private final LinkService links;
+    private final Checks checks;
+    private final Handlers handlers;
     private final DisplayService displays;
     private final LinkItem linkItems;
 
     private boolean isLinked(Block block) {
         return services.nodes().at(block) != null;
+    }
+
+    /**
+     * A disabled feature's linked blocks can't be broken, so its groups stay exactly as they were until it is turned back on: unlinking the
+     * last block would delete the group and drop its contents.
+     */
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    void onBreakWhileDisabled(BlockBreakEvent event) {
+        StorageGroup group = services.groupAt(event.getBlock());
+        if (group != null && checks.refused(event.getPlayer(), checks.enabled(group.type()))) event.setCancelled(true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -62,50 +72,59 @@ public final class NodeListener implements Listener {
         StorageGroup group = services.groups().byId(node.groupId());
         Location dropAt = block.getLocation().clone().add(0.5, 0.5, 0.5);
         ItemStack tool = player.getInventory().getItemInMainHand();
-        boolean silkTouch = player.getGameMode() != GameMode.CREATIVE && tool.containsEnchantment(Enchantment.SILK_TOUCH) && group != null;
-        if (silkTouch) {
+        StorageGroup silkTouched = player.getGameMode() != GameMode.CREATIVE && tool.containsEnchantment(Enchantment.SILK_TOUCH) ? group : null;
+        if (silkTouched != null) {
             event.setDropItems(false);
-            block.getWorld().dropItemNaturally(dropAt, linkItems.create(group, block.getType(), services.messages()));
+            block.getWorld().dropItemNaturally(dropAt, linkItems.create(silkTouched, block.getType(), services.messages()));
         }
-        links.unlink(node.pos(), dropAt, silkTouch);
+        links.unlink(node.pos(), dropAt, silkTouched != null);
         if (group == null) return;
         boolean removed = services.groups().byId(group.id()) == null;
-        Message message = removed
-                ? group.type().pick(Message.CHESTLINK_REMOVED, Message.AUTOCRAFT_REMOVED)
-                : group.type().pick(Message.CHESTLINK_UNLINKED, Message.AUTOCRAFT_UNLINKED);
-        services.send(player, message, Messages.group(group));
+        services.send(player, (removed ? GroupMessage.REMOVED : GroupMessage.UNLINKED).of(group.type()), Messages.group(group));
     }
 
+    /** Refuses a link item the player may not place. The linking itself waits for {@link #onPlaceFinal}. */
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     void onPlace(BlockPlaceEvent event) {
+        StorageGroup group = linkedGroup(event.getItemInHand());
+        if (group == null) return;
+        Player player = event.getPlayer();
+        if (checks.refused(player, relinkRefusal(player, group, event.getBlockPlaced()))) event.setCancelled(true);
+    }
+
+    /**
+     * Protection plugins may cancel up to HIGHEST, and the server also reverts a placement whose {@code canBuild} is false without
+     * cancelling it, so nothing may be linked or split for a block that wasn't kept.
+     */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    void onPlaceFinal(BlockPlaceEvent event) {
+        if (!event.canBuild()) return;
         LinkItem.Link link = linkItems.read(event.getItemInHand());
         StorageGroup group = link == null ? null : services.groups().byId(link.groupId());
-        if (group != null && group.type() == link.type() && relink(event, group)) return;
+        boolean stale = link != null && (group == null || group.type() != link.type());
+        if (stale) services.send(event.getPlayer(), Message.ERROR_STALE_LINK_ITEM);
+        else if (group != null && relink(event, group)) return;
         preventDoubleChest(event.getBlockPlaced());
+    }
+
+    private @Nullable StorageGroup linkedGroup(ItemStack item) {
+        LinkItem.Link link = linkItems.read(item);
+        if (link == null) return null;
+        StorageGroup group = services.groups().byId(link.groupId());
+        return group != null && group.type() == link.type() ? group : null;
     }
 
     /** Links a placed link item back to its group. Returns false if the block can't join the group, so it places normally. */
     private boolean relink(BlockPlaceEvent event, StorageGroup group) {
         Player player = event.getPlayer();
         Block block = event.getBlockPlaced();
-        Message refusal = relinkRefusal(player, group, block);
-        if (refusal != null) {
-            services.send(player, refusal, Messages.group(group));
-            event.setCancelled(true);
-            return true;
-        }
-        GroupTypeHandler handler = links.handler(group.type());
-        if (handler == null || !handler.isValidBlock(block)) return false;
-        links.addNode(group, block, Holders.facing(player).getOppositeFace());
-        services.send(player, group.type().pick(Message.CHESTLINK_LINKED, Message.AUTOCRAFT_LINKED), Messages.group(group));
+        if (!handlers.of(group).isValidBlock(block)) return false;
+        links.join(player, group, block, Holders.facing(player).getOppositeFace(), GroupMessage.LINKED.of(group.type()));
         return true;
     }
 
-    private @Nullable Message relinkRefusal(Player player, StorageGroup group, Block block) {
-        if (!links.isFeatureEnabled(group.type())) return Message.ERROR_FEATURE_DISABLED;
-        if (!services.access().canAccess(player.getUniqueId(), player, group)) return Message.ERROR_NO_ACCESS;
-        if (services.settings().isBlacklisted(block.getWorld().getName())) return Message.ERROR_WORLD_BLACKLISTED;
-        return null;
+    private @Nullable Refusal relinkRefusal(Player player, StorageGroup group, Block block) {
+        return Checks.first(links.linkingRefusal(player, group.type(), block.getWorld()), checks.use(player, group));
     }
 
     /** A chest placed next to a linked chest must not merge with it. */
@@ -155,21 +174,8 @@ public final class NodeListener implements Listener {
         long key = event.getChunk().getChunkKey();
         List<Node> inChunk = services.nodes().inChunk(world, key);
         if (inChunk.isEmpty()) return;
-        unlinkChangedBlocks(event.getChunk(), inChunk);
+        links.unlinkChangedBlocks(inChunk);
         displays.chunkLoaded(world, key);
-    }
-
-    /** Lazy validation: blocks changed behind our back (e.g. by WorldEdit) are unlinked when their chunk loads. */
-    private void unlinkChangedBlocks(Chunk chunk, List<Node> nodes) {
-        for (Node node : nodes) {
-            StorageGroup group = services.groups().byId(node.groupId());
-            GroupTypeHandler handler = group == null ? null : links.handler(group.type());
-            Block block = chunk.getBlock(node.pos().x() & 15, node.pos().y(), node.pos().z() & 15);
-            if (handler != null && !handler.isValidBlock(block)) {
-                log.warn("Unlinking {} from {}: block is now {}", node.pos(), group.name(), block.getType());
-                links.unlink(node.pos(), block.getLocation(), true);
-            }
-        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

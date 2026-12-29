@@ -1,102 +1,111 @@
 package com.jamesdpeters.chestsplusplus.persistence;
 
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.jamesdpeters.chestsplusplus.ChestsPlusPlus;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
+import com.jamesdpeters.chestsplusplus.persistence.BatchWriter.Result;
+import com.jamesdpeters.chestsplusplus.persistence.PendingChanges.Flush;
 import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-import java.util.stream.Stream;
+import java.util.function.Supplier;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.JdbiException;
-import org.jspecify.annotations.Nullable;
 
-/**
- * Write-behind persistence. The in-memory model is authoritative: stores mark keys dirty, and a flush snapshots them on the main thread
- * and writes them in one transaction on a single I/O thread. Batches run in order, so a key that changes while its batch is being written
- * is simply saved again by a later flush. A failed batch marks its keys dirty again, and the retry snapshots their current state.
- * <p>
- * A retry that fails again is split up, one transaction per store and then per key, so a key that can never be written doesn't block the
- * rest. Such a key is given up on after {@link #MAX_ATTEMPTS} failures, until it next changes. A failure only counts against a key when
- * something else committed, so a database outage retries everything instead of giving up on it.
- * {@link #markDirty}, {@link #flush} and {@link #load} are main-thread only.
- */
+/** Write-behind persistence: main-thread snapshots, ordered I/O transactions and main-thread completions. */
 @Slf4j(topic = ChestsPlusPlus.NAME)
 @RequiredArgsConstructor
 public final class Persistence {
 
     static final int MAX_ATTEMPTS = 3;
+    private static final int CLOSE_ROUNDS = 3;
+    private static final int CLOSE_TIMEOUT_SECONDS = 30;
 
     private final Database database;
-    /** Runs a task on the server thread; used for write completions. */
+    /** The scheduler can drop tasks during disable; close drains the completion queue itself. */
     private final Consumer<Runnable> mainThread;
+    private final PendingChanges changes = new PendingChanges();
+    private final Queue<Runnable> completions = new ConcurrentLinkedQueue<>();
     private final ExecutorService io = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "ChestsPlusPlus-persistence-io");
         thread.setDaemon(true);
         return thread;
     });
-    private final Map<Store<?, ?>, Set<?>> dirty = new LinkedHashMap<>();
-    private final Map<StoreKey, Integer> failures = new HashMap<>();
     private int inFlight;
-    private boolean failing;
 
-    public void register(Store<?, ?> store) {
-        dirty.put(store, new LinkedHashSet<>());
+    public <S extends Store<?, ?>> S register(S store) {
+        changes.register(store);
+        return store;
     }
 
-    /** One hash-set add. */
+    /** Main thread: one hash-set add outside together. */
     public <K> void markDirty(Store<K, ?> store, K key) {
-        keys(store).add(key);
+        changes.markDirty(store, key);
+    }
+
+    /**
+     * Saves the keys marked by changes as one transaction, including retries and later edits until they commit. Nested or overlapping
+     * changes share a unit. This groups persistence only: if changes throws, it leaves model edits in place and saves their keys independently.
+     */
+    public <T> T together(Supplier<T> changes) {
+        return this.changes.together(changes);
+    }
+
+    public void together(Runnable changes) {
+        together(() -> {
+            changes.run();
+            return null;
+        });
     }
 
     public boolean isDirty(Store<?, ?> store, Object key) {
-        return keys(store).contains(key);
+        return changes.isDirty(store, key);
     }
 
     /** Dirty keys plus keys in batches still being written. */
     public int pending() {
-        return inFlight + dirty.values().stream().mapToInt(Set::size).sum();
+        return inFlight + changes.size();
     }
 
-    /** Runs each store's load, in registration order, before anything is flushed. */
+    /** Main thread, at startup, in registration order. */
     public void load() {
-        dirty.keySet().forEach(store -> store.load(database.handle()));
+        changes.load(database);
     }
 
-    /** Writes every dirty key. The future completes on the main thread once they are committed, or fails if any of them failed. */
+    /**
+     * Main thread: snapshots dirty keys. The future completes on the main thread once they commit, or fails if any failed. Failed keys
+     * are logged and retried by the next flush, so callers that don't need to know can ignore it.
+     */
+    @CanIgnoreReturnValue
     public CompletableFuture<Void> flush() {
-        dirty.keySet().forEach(Store::beforeFlush);
-        List<Batch<?, ?>> batches = dirty.keySet().stream().<Batch<?, ?>>map(this::take).filter(batch -> !batch.writes().isEmpty()).toList();
-        int keys = batches.stream().mapToInt(batch -> batch.writes().size()).sum();
-        if (keys == 0) return CompletableFuture.completedFuture(null);
-        inFlight += keys;
-        boolean isolate = failing || batches.stream().flatMap(Batch::keys).anyMatch(failures::containsKey);
+        Flush flush = changes.take();
+        if (flush.size() == 0) return CompletableFuture.completedFuture(null);
+        inFlight += flush.size();
         CompletableFuture<Void> done = new CompletableFuture<>();
         io.execute(() -> {
-            Attempts attempts = write(batches, isolate);
-            mainThread.accept(() -> written(batches, keys, attempts, done));
+            Result result = new BatchWriter(database.handle()).write(flush);
+            completions.add(() -> written(flush, result, done));
+            mainThread.accept(this::runCompletions);
         });
         return done;
     }
 
-    /** Flushes, waits for the I/O thread to finish, and closes the database. A failed final write is logged. */
+    /** Main thread: drains writes and completions, retries failures, then closes the database. */
     public void close() {
-        flush();
-        io.shutdown();
-        try {
-            if (!io.awaitTermination(30, TimeUnit.SECONDS)) log.warn("ChestsPlusPlus persistence did not finish saving within 30s");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        for (int round = 0; round < CLOSE_ROUNDS; round++) {
+            flush();
+            if (!awaitIdle()) break;
+            runCompletions();
+            if (pending() == 0) break;
         }
+        if (pending() > 0) log.error("Failed to save {} ChestsPlusPlus change(s) before shutdown: {}", pending(), unsaved());
+        io.shutdown();
         try {
             database.close();
         } catch (JdbiException e) {
@@ -104,101 +113,32 @@ public final class Persistence {
         }
     }
 
-    private Attempts write(List<Batch<?, ?>> batches, boolean isolate) {
-        Attempts attempts = new Attempts();
-        if (attempts.run(batches)) return attempts;
-        if (isolate) batches.forEach(attempts::isolate);
-        else attempts.failAll(batches);
-        return attempts;
+    private void written(Flush flush, Result result, CompletableFuture<Void> done) {
+        inFlight -= flush.size();
+        RuntimeException error = changes.written(flush, result);
+        if (error == null) done.complete(null);
+        else done.completeExceptionally(error);
     }
 
-    private void written(List<Batch<?, ?>> batches, int keys, Attempts attempts, CompletableFuture<Void> done) {
-        inFlight -= keys;
-        batches.stream().flatMap(Batch::keys).filter(key -> !attempts.failed.containsKey(key)).forEach(failures::remove);
-        if (attempts.failed.isEmpty()) {
-            failing = false;
-            done.complete(null);
-            return;
-        }
-        RuntimeException error = attempts.failed.values().iterator().next();
-        if (!failing) log.warn("Failed to save {} ChestsPlusPlus change(s); will retry", attempts.failed.size(), error);
-        failing = true;
-        attempts.failed.forEach((key, keyError) -> retryOrGiveUp(key, keyError, attempts.committed));
-        done.completeExceptionally(error);
+    private void runCompletions() {
+        Runnable completion;
+        while ((completion = completions.poll()) != null) completion.run();
     }
 
-    private void retryOrGiveUp(StoreKey key, RuntimeException error, boolean databaseWorks) {
-        int failed = databaseWorks ? failures.merge(key, 1, Integer::sum) : 0;
-        if (failed < MAX_ATTEMPTS) {
-            this.<Object>keys(key.store()).add(key.key());
-            return;
-        }
-        log.error("Gave up saving {} {} after {} failed attempts; it is saved again when it next changes", key.store().getClass().getSimpleName(),
-                key.key(), failed, error);
-    }
-
-    private <K, S> Batch<K, S> take(Store<K, S> store) {
-        Set<K> dirtyKeys = keys(store);
-        List<Write<K, S>> writes = dirtyKeys.stream().map(key -> new Write<>(key, store.snapshot(key))).toList();
-        dirtyKeys.clear();
-        return new Batch<>(store, writes);
-    }
-
-    @SuppressWarnings("unchecked")
-    private <K> Set<K> keys(Store<?, ?> store) {
-        Set<?> keys = dirty.get(store);
-        if (keys == null) throw new IllegalStateException(store.getClass().getSimpleName() + " is not registered");
-        return (Set<K>) keys;
-    }
-
-    /** The transactions one flush tries on the I/O thread, and the keys that failed. */
-    private final class Attempts {
-
-        final Map<StoreKey, RuntimeException> failed = new LinkedHashMap<>();
-        boolean committed;
-        @Nullable RuntimeException lastError;
-
-        boolean run(List<Batch<?, ?>> batches) {
-            try {
-                database.handle().useTransaction(handle -> batches.forEach(batch -> batch.apply(handle)));
-                committed = true;
-                return true;
-            } catch (RuntimeException e) {
-                lastError = e;
-                return false;
-            }
-        }
-
-        void isolate(Batch<?, ?> batch) {
-            if (run(List.of(batch))) return;
-            batch.singles().stream().filter(single -> !run(List.of(single))).forEach(single -> failAll(List.of(single)));
-        }
-
-        void failAll(List<Batch<?, ?>> batches) {
-            RuntimeException error = Objects.requireNonNull(lastError);
-            batches.stream().flatMap(Batch::keys).forEach(key -> failed.put(key, error));
+    /** Waits for every submitted write without stopping the I/O thread, so close can retry. */
+    private boolean awaitIdle() {
+        try {
+            CompletableFuture.runAsync(() -> {}, io).orTimeout(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS).join();
+            return true;
+        } catch (CompletionException e) {
+            log.warn("ChestsPlusPlus persistence did not finish saving within {}s", CLOSE_TIMEOUT_SECONDS);
+            return false;
         }
     }
 
-    private record StoreKey(Store<?, ?> store, Object key) {}
-
-    private record Write<K, S>(K key, @Nullable S snapshot) {}
-
-    private record Batch<K, S>(Store<K, S> store, List<Write<K, S>> writes) {
-
-        Stream<StoreKey> keys() {
-            return writes.stream().map(write -> new StoreKey(store, write.key()));
-        }
-
-        List<Batch<K, S>> singles() {
-            return writes.stream().map(write -> new Batch<>(store, List.of(write))).toList();
-        }
-
-        void apply(Handle handle) {
-            List<K> deletes = writes.stream().filter(write -> write.snapshot() == null).map(Write::key).toList();
-            List<S> snapshots = writes.stream().map(Write::snapshot).filter(Objects::nonNull).toList();
-            if (!deletes.isEmpty()) store.delete(handle, deletes);
-            if (!snapshots.isEmpty()) store.write(handle, snapshots);
-        }
+    private Map<String, Integer> unsaved() {
+        Map<String, Integer> unsaved = changes.unsaved();
+        if (inFlight > 0) unsaved.put("still being written", inFlight);
+        return unsaved;
     }
 }

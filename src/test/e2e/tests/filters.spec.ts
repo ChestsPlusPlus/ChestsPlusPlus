@@ -1,91 +1,101 @@
-import { sleep, test } from '@plugwright/runner';
+import { test } from '@plugwright/runner';
+import { expectContains, expectWithinTicks, type Server, waitTicks } from './support.js';
 
-// Phase 4 E2E: a filtered hopper on a real 26.3 server. The first source slot is rejected, so this also checks the
-// stall avoidance from spike S1b (the hopper must still move the allowed item).
+const MIXED = '{Items:[{Slot:0b,id:"minecraft:dirt",count:3},{Slot:1b,id:"minecraft:stone",count:2}]}';
 
-function expectContains(text: string, needle: string) {
-  if (!text.includes(needle)) throw new Error(`expected ${JSON.stringify(needle)} in ${JSON.stringify(text)}`);
+// Place the source last. At a raised tick rate a hopper can move items between the placement and filter commands.
+async function filteredHopper(server: Server, x: number, allowed: string) {
+  await server.execute(`setblock ${x} -42 12 minecraft:chest`);
+  await server.execute(`setblock ${x} -41 12 minecraft:hopper[facing=down]`);
+  expectContains(await server.execute(`cpptest filter ${x} -41 12 allow minecraft:${allowed}`), 'indexed=true');
 }
 
-test('an allow filter only lets the allowed item through, even behind a rejected slot', async ({ server }) => {
-  for (const command of [
-    'forceload add 0 0',
-    'setblock 4 -52 12 minecraft:chest',
-    'setblock 4 -51 12 minecraft:hopper[facing=down]',
-    'setblock 4 -50 12 minecraft:chest{Items:[{Slot:0b,id:"minecraft:dirt",count:3},{Slot:1b,id:"minecraft:stone",count:2}]}',
-  ]) {
-    await server.execute(command);
-  }
-  expectContains(await server.execute('cpptest filter 4 -51 12 allow minecraft:stone'), 'indexed=true');
-  await sleep(2500);
-
-  const sink = await server.execute('data get block 4 -52 12 Items');
-  expectContains(sink, 'minecraft:stone');
-  if (sink.includes('minecraft:dirt')) throw new Error(`dirt passed the filter: ${sink}`);
-  expectContains(await server.execute('data get block 4 -50 12 Items'), 'minecraft:dirt');
-});
-
-type Server = { execute(cmd: string): Promise<string> };
-
-/**
- * A hopper at (x, -51, z) that only allows {@code allowed}, over an empty chest and below {@code source}, which is placed after the
- * filter so the hopper never sees it unfiltered. Returns the sink's and the source's items.
- */
-async function pullThroughFilter(server: Server, x: number, z: number, source: string, allowed: string) {
-  await server.execute(`setblock ${x} -52 ${z} minecraft:chest`);
-  await server.execute(`setblock ${x} -51 ${z} minecraft:hopper[facing=down]`);
-  expectContains(await server.execute(`cpptest filter ${x} -51 ${z} allow ${allowed}`), 'indexed=true');
-  await server.execute(`setblock ${x} -50 ${z} ${source}`);
-  await sleep(2500);
-  return { sink: await server.execute(`data get block ${x} -52 ${z} Items`), source: await server.execute(`data get block ${x} -50 ${z} Items`) };
+async function expectDelivery(server: Server, x: number, item: string, count: number) {
+  const sink = await expectWithinTicks(server, () => server.execute(`cpptest items ${x} -42 12`), `0:minecraft:${item}[]x${count}`, 50);
+  if (sink.includes(' ; ')) throw new Error(`unexpected extra items in sink: ${sink}`);
 }
 
-function expectMissing(text: string, needle: string) {
-  if (text.includes(needle)) throw new Error(`unexpected ${JSON.stringify(needle)} in ${JSON.stringify(text)}`);
+async function expectNoTransfer(server: Server, x: number) {
+  await waitTicks(server, 50);
+  expectContains(await server.execute(`cpptest items ${x} -41 12`), 'empty');
+  expectContains(await server.execute(`cpptest items ${x} -42 12`), 'empty');
 }
 
-test('a filtered hopper under a furnace only takes what vanilla exposes below it', async ({ server }) => {
-  const coal = await pullThroughFilter(server, 4, 14,
-    'minecraft:furnace{Items:[{Slot:0b,id:"minecraft:coal",count:3},{Slot:1b,id:"minecraft:coal",count:3},{Slot:2b,id:"minecraft:iron_ingot",count:3}]}',
-    'minecraft:coal');
-  expectMissing(coal.sink, 'minecraft:coal');
-  expectContains(coal.source, 'minecraft:coal');
-
-  const bucket = await pullThroughFilter(server, 6, 14,
-    'minecraft:furnace{Items:[{Slot:1b,id:"minecraft:bucket",count:1},{Slot:2b,id:"minecraft:iron_ingot",count:3}]}', 'minecraft:bucket');
-  expectContains(bucket.sink, 'minecraft:bucket');
-});
-
-test('a filtered hopper under a brewing stand only takes what vanilla exposes below it', async ({ server }) => {
-  const wart = await pullThroughFilter(server, 8, 14,
-    'minecraft:brewing_stand{Items:[{Slot:0b,id:"minecraft:potion",count:1},{Slot:3b,id:"minecraft:nether_wart",count:3},{Slot:4b,id:"minecraft:blaze_powder",count:3}]}',
-    'minecraft:nether_wart');
-  expectMissing(wart.sink, 'minecraft:nether_wart');
-  // The whole stand's data is cut short in the reply, so check the ingredient and fuel slots on their own.
-  expectContains(await server.execute('data get block 8 -50 14 Items[{Slot:3b}].id'), 'minecraft:nether_wart');
-  expectContains(await server.execute('data get block 8 -50 14 Items[{Slot:4b}].id'), 'minecraft:blaze_powder');
-
-  const bottle = await pullThroughFilter(server, 10, 14,
-    'minecraft:brewing_stand{Items:[{Slot:0b,id:"minecraft:potion",count:1},{Slot:3b,id:"minecraft:glass_bottle",count:1}]}', 'minecraft:glass_bottle');
-  expectContains(bottle.sink, 'minecraft:glass_bottle');
-});
-
-test('skipping a rejected item never gets past a locked chest', async ({ server }) => {
-  expectContains(await server.execute('cpptest lock 12 -50 14'), 'cpptest lock ok');
-  const locked = await pullThroughFilter(server, 12, 14,
-    'minecraft:chest{Items:[{Slot:0b,id:"minecraft:dirt",count:3},{Slot:1b,id:"minecraft:stone",count:2}]}', 'minecraft:stone');
-  expectMissing(locked.sink, 'minecraft:stone');
+test('a filtered hopper pulls only the allowed item behind a rejected slot', async ({ server }) => {
+  await filteredHopper(server, 16, 'stone');
+  await server.execute(`setblock 16 -40 12 minecraft:chest${MIXED}`);
+  await expectDelivery(server, 16, 'stone', 2);
+  expectContains(await server.execute('cpptest items 16 -40 12'), '0:minecraft:dirt[]x3');
 });
 
 test('a hopper pushing into a filtered hopper skips its rejected first slot', async ({ server }) => {
-  await server.execute('setblock 11 -52 6 minecraft:chest');
-  await server.execute('setblock 11 -51 6 minecraft:hopper[facing=down]');
-  expectContains(await server.execute('cpptest filter 11 -51 6 allow minecraft:stone'), 'indexed=true');
-  await server.execute('setblock 10 -51 6 minecraft:hopper[facing=east]{Items:[{Slot:0b,id:"minecraft:dirt",count:3},{Slot:1b,id:"minecraft:stone",count:2}]}');
-  await sleep(2500);
+  await filteredHopper(server, 18, 'stone');
+  await server.execute(`setblock 17 -41 12 minecraft:hopper[facing=east]${MIXED}`);
+  await expectDelivery(server, 18, 'stone', 2);
+  expectContains(await server.execute('cpptest items 17 -41 12'), '0:minecraft:dirt[]x3');
+});
 
-  const sink = await server.execute('data get block 11 -52 6 Items');
-  expectContains(sink, 'minecraft:stone');
-  expectMissing(sink, 'minecraft:dirt');
-  expectContains(await server.execute('data get block 10 -51 6 Items'), 'minecraft:dirt');
+test('skipping a rejected item respects a locked chest', async ({ server }) => {
+  await filteredHopper(server, 20, 'stone');
+  expectContains(await server.execute('cpptest lock 20 -40 12'), 'cpptest lock ok');
+  await server.execute(`setblock 20 -40 12 minecraft:chest${MIXED}`);
+  await expectNoTransfer(server, 20);
+  expectContains(await server.execute('cpptest items 20 -40 12'), '1:minecraft:stone[]x2');
+});
+
+test('a filtered hopper skips a rejected slot in the shared ChestLink inventory', async ({ server }) => {
+  await filteredHopper(server, 22, 'stone');
+  await server.execute('setblock 22 -40 12 minecraft:chest');
+  expectContains(await server.execute('cpptest link chestlink E2EOwner filtered 22 -40 12'), 'cpptest link ok');
+  await server.execute(`setblock 24 -40 12 minecraft:chest${MIXED}`);
+  expectContains(await server.execute('cpptest link chestlink E2EOwner filtered 24 -40 12'), 'cpptest link ok');
+  await expectDelivery(server, 22, 'stone', 2);
+  expectContains(await server.execute('cpptest group chestlink E2EOwner filtered'), 'items={DIRT=3}');
+});
+
+for (const [index, machine] of ['furnace', 'blast_furnace', 'smoker'].entries()) {
+  test(`a filtered hopper leaves ${machine} input and fuel in place`, async ({ server }) => {
+    const x = index * 2;
+    await filteredHopper(server, x, 'coal');
+    const data = '{Items:[{Slot:0b,id:"minecraft:coal",count:3},{Slot:1b,id:"minecraft:coal",count:5},{Slot:2b,id:"minecraft:glass",count:5}]}';
+    await server.execute(`setblock ${x} -40 12 minecraft:${machine}${data}`);
+    await expectNoTransfer(server, x);
+    const source = await server.execute(`cpptest items ${x} -40 12`);
+    expectContains(source, '0:minecraft:coal[]x3');
+    expectContains(source, '1:minecraft:coal[]x5');
+  });
+}
+
+for (const [index, bucket] of ['bucket', 'water_bucket'].entries()) {
+  test(`a filtered hopper can drain a returned furnace ${bucket}`, async ({ server }) => {
+    const x = 6 + index * 2;
+    await filteredHopper(server, x, bucket);
+    const data = `{Items:[{Slot:1b,id:"minecraft:${bucket}",count:1},{Slot:2b,id:"minecraft:glass",count:5}]}`;
+    await server.execute(`setblock ${x} -40 12 minecraft:furnace${data}`);
+    await expectDelivery(server, x, bucket, 1);
+    expectContains(await server.execute(`cpptest items ${x} -40 12`), 'items 2:minecraft:glass[]x5');
+  });
+}
+
+for (const [index, item] of ['blaze_powder', 'nether_wart'].entries()) {
+  test(`a filtered hopper leaves brewing ${item} inside the stand`, async ({ server }) => {
+    const x = 10 + index * 2;
+    await filteredHopper(server, x, item);
+    const data = '{Fuel:20b,Items:[{Slot:0b,id:"minecraft:potion",count:1},{Slot:3b,id:"minecraft:nether_wart",count:3},{Slot:4b,id:"minecraft:blaze_powder",count:5}]}';
+    await server.execute(`setblock ${x} -40 12 minecraft:brewing_stand${data}`);
+    await expectNoTransfer(server, x);
+    const source = await server.execute(`cpptest items ${x} -40 12`);
+    expectContains(source, '3:minecraft:nether_wart[]x3');
+    expectContains(source, '4:minecraft:blaze_powder[]x5');
+  });
+}
+
+test('a filtered hopper can drain a returned brewing bottle', async ({ server }) => {
+  await filteredHopper(server, 14, 'glass_bottle');
+  const data = '{Fuel:20b,Items:[{Slot:0b,id:"minecraft:potion",count:1},{Slot:3b,id:"minecraft:glass_bottle",count:1}]}';
+  await server.execute(`setblock 14 -40 12 minecraft:brewing_stand${data}`);
+  await expectDelivery(server, 14, 'glass_bottle', 1);
+  const source = await server.execute('cpptest items 14 -40 12');
+  expectContains(source, '0:minecraft:potion');
+  if (source.includes('minecraft:glass_bottle')) throw new Error(`bottle was left behind: ${source}`);
 });

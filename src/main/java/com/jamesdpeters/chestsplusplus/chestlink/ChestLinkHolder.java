@@ -1,18 +1,18 @@
 package com.jamesdpeters.chestsplusplus.chestlink;
 
+import com.jamesdpeters.chestsplusplus.core.CppInventoryHolder;
+import com.jamesdpeters.chestsplusplus.core.PaperApi;
+import com.jamesdpeters.chestsplusplus.core.Viewers;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
-import java.util.List;
 import lombok.Getter;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
-import org.bukkit.entity.HumanEntity;
 import org.bukkit.inventory.Inventory;
-import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.jspecify.annotations.Nullable;
 
 /** The custom holder of a ChestLink's shared 54-slot inventory (Paper's recommended identification pattern). */
-public final class ChestLinkHolder implements InventoryHolder {
+public final class ChestLinkHolder implements CppInventoryHolder {
 
     @Getter private final ChestLinkGroup group;
     private Inventory inventory;
@@ -38,8 +38,8 @@ public final class ChestLinkHolder implements InventoryHolder {
      * viewers are closed first, as the old inventory is discarded.
      */
     public void retitle(Component title) {
-        @Nullable ItemStack[] contents = inventory.getContents();
-        List.copyOf(inventory.getViewers()).forEach(HumanEntity::closeInventory);
+        @Nullable ItemStack[] contents = PaperApi.contents(inventory);
+        Viewers.close(inventory);
         inventory = Bukkit.createInventory(this, ChestLinkGroup.SIZE, title);
         inventory.setContents(contents);
         group.attachInventory(inventory);

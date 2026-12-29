@@ -2,24 +2,46 @@ package com.jamesdpeters.chestsplusplus.filter;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.jamesdpeters.chestsplusplus.Permissions;
 import com.jamesdpeters.chestsplusplus.filter.HopperFilter.Match;
 import com.jamesdpeters.chestsplusplus.filter.HopperFilter.Mode;
+import com.jamesdpeters.chestsplusplus.link.SyntheticMoveEvent;
+import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
+import com.jamesdpeters.chestsplusplus.model.GroupType;
 import com.jamesdpeters.chestsplusplus.testing.PluginTestBase;
+import com.jamesdpeters.chestsplusplus.testing.WallSigns;
+import io.papermc.paper.event.inventory.PrepareHopperTransferEvent;
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import net.kyori.adventure.text.Component;
+import org.bukkit.ExplosionResult;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.block.Container;
 import org.bukkit.block.Hopper;
+import org.bukkit.entity.ItemDisplay;
+import org.bukkit.event.Event;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.event.inventory.InventoryPickupItemEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockbukkit.mockbukkit.MockBukkit;
 import org.mockbukkit.mockbukkit.entity.PlayerMock;
 
 class FilterIntegrationTest extends PluginTestBase {
@@ -30,9 +52,8 @@ class FilterIntegrationTest extends PluginTestBase {
 
     @BeforeEach
     void setUp() {
-        world = server.addSimpleWorld("world");
-        world.loadChunk(0, 0);
-        filters = plugin.services().get(FilterService.class);
+        world = tileWorld("world");
+        filters = features().filters();
     }
 
     private static HopperFilter filter(Material material, Mode mode, Match match) {
@@ -43,6 +64,10 @@ class FilterIntegrationTest extends PluginTestBase {
         Block block = world.getBlockAt(x, 64, 0);
         block.setType(Material.HOPPER);
         return block;
+    }
+
+    private Inventory inventoryOf(Block block) {
+        return ((Container) block.getState(false)).getInventory();
     }
 
     @Test
@@ -82,11 +107,11 @@ class FilterIntegrationTest extends PluginTestBase {
         filters.write(hopper, stored);
 
         assertThat(filters.read(hopper)).isEqualTo(stored);
-        assertThat(filters.get(hopper)).isNotNull();
+        assertThat(filters.index().get(hopper)).isNotNull();
         FilterCodec codec = new FilterCodec(plugin);
         assertThat(codec.read(((Hopper) hopper.getState(false)).getPersistentDataContainer())).isEqualTo(stored);
         // Per side: an Allow row (green pane + stone) and a Deny row (red pane + log); 4 sides; no glow outline.
-        assertThat(filters.displayCount()).isEqualTo(16);
+        assertThat(filters.displays().displayCount()).isEqualTo(16);
         var icons = world.getEntitiesByClass(org.bukkit.entity.ItemDisplay.class);
         assertThat(icons).noneMatch(e -> e.isGlowing());
         assertThat(icons).allMatch(e -> e.getItemDisplayTransform() == org.bukkit.entity.ItemDisplay.ItemDisplayTransform.GUI);
@@ -94,14 +119,166 @@ class FilterIntegrationTest extends PluginTestBase {
         assertThat(icons).filteredOn(e -> e.getItemStack().getType() == Material.RED_STAINED_GLASS_PANE).hasSize(4);
 
         filters.write(hopper, List.of());
-        assertThat(filters.get(hopper)).isNull();
-        assertThat(filters.displayCount()).isZero();
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.displays().displayCount()).isZero();
+    }
+
+    @Test
+    void chunkUnloadDropsOnlyThatChunksFilters() {
+        world.loadChunk(1, 0);
+        Block unloading = hopperAt(0);
+        Block staying = hopperAt(16);
+        filters.write(unloading, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
+        filters.write(staying, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
+
+        filters.chunkUnloaded(world.getChunkAt(0, 0));
+
+        assertThat(filters.index().get(unloading)).isNull();
+        assertThat(filters.index().get(staying)).isNotNull();
+        assertThat(filters.index().indexedCount()).isEqualTo(1);
+        assertThat(filters.displays().displayCount()).isEqualTo(8);
+    }
+
+    private Inventory chestOfDirtAndStone() {
+        Block chest = world.getBlockAt(0, 65, 0);
+        chest.setType(Material.CHEST);
+        Inventory source = inventoryOf(chest);
+        source.setItem(0, ItemStack.of(Material.DIRT, 5));
+        source.setItem(1, ItemStack.of(Material.STONE, 5));
+        return source;
+    }
+
+    private Inventory stoneHopper() {
+        Block hopper = hopperAt(0);
+        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
+        return inventoryOf(hopper);
+    }
+
+    @Test
+    void aPullSkipsRejectedSlotsWithoutMovingAnythingOrOverridingOtherPlugins() {
+        Inventory source = chestOfDirtAndStone();
+        source.setItem(3, ItemStack.of(Material.STONE));
+        source.setItem(4, ItemStack.of(Material.GRAVEL));
+        Inventory destination = stoneHopper();
+        PrepareHopperTransferEvent event = new PrepareHopperTransferEvent(source, destination, false);
+        event.setSlotAllowed(3, false);
+
+        server.getPluginManager().callEvent(event);
+
+        assertThat(event.isSlotAllowed(0)).isFalse();
+        assertThat(event.isSlotAllowed(1)).isTrue();
+        assertThat(event.isSlotAllowed(2)).isTrue();
+        assertThat(event.isSlotAllowed(3)).isFalse();
+        assertThat(event.isSlotAllowed(4)).isFalse();
+        assertThat(source.getItem(0)).isEqualTo(ItemStack.of(Material.DIRT, 5));
+        assertThat(source.getItem(1)).isEqualTo(ItemStack.of(Material.STONE, 5));
+        assertThat(destination.isEmpty()).isTrue();
+    }
+
+    @Test
+    void aPushUsesOnlyTheReceivingHoppersFilter() {
+        Block sender = hopperAt(1);
+        filters.write(sender, List.of(filter(Material.DIRT, Mode.ALLOW, Match.TYPE)));
+        Inventory source = inventoryOf(sender);
+        source.setItem(0, ItemStack.of(Material.DIRT));
+        source.setItem(1, ItemStack.of(Material.STONE));
+        PrepareHopperTransferEvent event = new PrepareHopperTransferEvent(source, stoneHopper(), true);
+
+        server.getPluginManager().callEvent(event);
+
+        assertThat(event.isSlotAllowed(0)).isFalse();
+        assertThat(event.isSlotAllowed(1)).isTrue();
+    }
+
+    @Test
+    void unfilteredAndDisabledHoppersLeaveAllSlotsAvailable() throws IOException {
+        Inventory source = chestOfDirtAndStone();
+        PrepareHopperTransferEvent unfiltered = new PrepareHopperTransferEvent(source, inventoryOf(hopperAt(1)), false);
+        server.getPluginManager().callEvent(unfiltered);
+        assertThat(unfiltered.isSlotAllowed(0)).isTrue();
+
+        Inventory destination = stoneHopper();
+        setHopperFilters(false);
+        PrepareHopperTransferEvent disabled = new PrepareHopperTransferEvent(source, destination, false);
+        server.getPluginManager().callEvent(disabled);
+        assertThat(disabled.isSlotAllowed(0)).isTrue();
+    }
+
+    @Test
+    void movesWithoutPreparationAreCheckedWithoutTransferringAnAlternative() {
+        Inventory source = chestOfDirtAndStone();
+        Inventory destination = stoneHopper();
+        InventoryMoveItemEvent rejected = new InventoryMoveItemEvent(source, ItemStack.of(Material.DIRT), destination, false);
+        InventoryMoveItemEvent accepted = new InventoryMoveItemEvent(source, ItemStack.of(Material.STONE), destination, false);
+
+        server.getPluginManager().callEvent(rejected);
+        server.getPluginManager().callEvent(accepted);
+
+        assertThat(rejected.isCancelled()).isTrue();
+        assertThat(accepted.isCancelled()).isFalse();
+        assertThat(destination.isEmpty()).isTrue();
+        assertThat(source.getItem(1)).isEqualTo(ItemStack.of(Material.STONE, 5));
+    }
+
+    @Test
+    void looseItemsStillNeedToPassTheFilter() {
+        Inventory hopper = stoneHopper();
+        InventoryPickupItemEvent rejected = new InventoryPickupItemEvent(hopper, world.dropItem(hopper.getLocation(), ItemStack.of(Material.DIRT)));
+        InventoryPickupItemEvent accepted = new InventoryPickupItemEvent(hopper, world.dropItem(hopper.getLocation(), ItemStack.of(Material.STONE)));
+
+        server.getPluginManager().callEvent(rejected);
+        server.getPluginManager().callEvent(accepted);
+
+        assertThat(rejected.isCancelled()).isTrue();
+        assertThat(accepted.isCancelled()).isFalse();
+    }
+
+    @Test
+    void explodingAHopperDropsItsIndexEntryAndDisplays() {
+        Block hopper = hopperAt(0);
+        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
+
+        server.getPluginManager()
+                .callEvent(new BlockExplodeEvent(hopper, hopper.getState(), new ArrayList<>(List.of(hopper)), 1f, ExplosionResult.DESTROY));
+
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.displays().displayCount()).isZero();
+    }
+
+    @Test
+    void syntheticMovesCheckTheFilterUnlessTheyRelayARealMove() {
+        Inventory destination = stoneHopper();
+        Inventory source = chestOfDirtAndStone();
+
+        assertThat(SyntheticMoveEvent.allows(source, ItemStack.of(Material.DIRT), destination)).isFalse();
+        assertThat(SyntheticMoveEvent.allows(source, ItemStack.of(Material.STONE), destination)).isTrue();
+        assertThat(SyntheticMoveEvent.allowsRelayed(source, ItemStack.of(Material.DIRT), destination)).isTrue();
+        assertThat(destination.isEmpty()).isTrue();
+        assertThat(source.getItem(1).getAmount()).isEqualTo(5);
+    }
+
+    @Test
+    void aPullFromAChestLinkChecksAllFiftyFourSlots() {
+        Inventory destination = stoneHopper();
+        Block chest = world.getBlockAt(0, 65, 0);
+        chest.setType(Material.CHEST);
+        PlayerMock alice = server.addPlayer("Alice");
+        WallSigns.write(alice, chest, "[ChestLink]", "mats");
+        Inventory group = ((ChestLinkGroup) services().groups().find(GroupType.CHESTLINK, alice.getUniqueId(), "mats")).inventory();
+        group.setItem(52, ItemStack.of(Material.STONE));
+        group.setItem(53, ItemStack.of(Material.DIRT));
+
+        PrepareHopperTransferEvent event = new PrepareHopperTransferEvent(group, destination, false);
+        server.getPluginManager().callEvent(event);
+
+        assertThat(event.isSlotAllowed(52)).isTrue();
+        assertThat(event.isSlotAllowed(53)).isFalse();
     }
 
     @Test
     void editorAddsCyclesMovesRemovesAndClears() {
         Block hopper = hopperAt(0);
-        FilterEditorHolder editor = new FilterEditorHolder(hopper, List.of(), plugin.services().messages(), filters);
+        FilterEditorHolder editor = new FilterEditorHolder(hopper, List.of(), services().messages(), filters, (p, b) -> null);
         var LEFT = FilterEditorHolder.Click.LEFT;
 
         // Empty rows show coloured placeholders explaining what to do.
@@ -143,13 +320,175 @@ class FilterIntegrationTest extends PluginTestBase {
     }
 
     @Test
+    void disablingThePluginClosesAnOpenEditorSoItsGhostItemsAreNeverLeftUnguarded() {
+        Block hopper = hopperAt(0);
+        PlayerMock player = server.addPlayer();
+        FilterEditorHolder editor = new FilterEditorHolder(hopper, List.of(filter(Material.DIAMOND, Mode.ALLOW, Match.EXACT)),
+                services().messages(), filters, (p, b) -> null);
+        player.openInventory(editor.getInventory());
+
+        server.getPluginManager().disablePlugin(plugin);
+
+        assertThat(player.getOpenInventory().getTopInventory()).isNotSameAs(editor.getInventory());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"feature", "world"})
+    void anOpenEditorStopsSavingWhenSettingsRevokeAccess(String reason) {
+        Block hopper = hopperAt(0);
+        List<HopperFilter> original = List.of(filter(Material.COAL, Mode.ALLOW, Match.TYPE));
+        filters.write(hopper, original);
+        PlayerMock player = server.addPlayer();
+        FilterEditorHolder editor = openEditorOn(hopper, player);
+        switch (reason) {
+            case "feature" -> reconfigure("features.hopper-filters", false);
+            case "world" -> reconfigure("worlds.blacklist", List.of("world"));
+            default -> throw new IllegalArgumentException(reason);
+        }
+
+        editor.onClick(player, FilterEditorHolder.CLEAR_SLOT, null, ClickType.LEFT);
+
+        assertThat(filters.read(hopper)).containsExactlyElementsOf(original);
+        assertThat(player.getOpenInventory().getTopInventory()).isNotSameAs(editor.getInventory());
+    }
+
+    private FilterEditorHolder openEditorOn(Block hopper, PlayerMock player) {
+        player.setSneaking(true);
+        server.getPluginManager()
+                .callEvent(new PlayerInteractEvent(player, Action.RIGHT_CLICK_BLOCK, null, hopper, BlockFace.UP, EquipmentSlot.HAND));
+        return (FilterEditorHolder) player.getOpenInventory().getTopInventory().getHolder();
+    }
+
+    @Test
+    void anOpenEditorSavesNothingOnceThePlayerLosesTheFilterPermission() {
+        Block hopper = hopperAt(0);
+        filters.write(hopper, List.of(filter(Material.DIAMOND, Mode.ALLOW, Match.EXACT)));
+        PlayerMock player = server.addPlayer();
+        FilterEditorHolder editor = openEditorOn(hopper, player);
+
+        player.addAttachment(plugin, Permissions.FILTER, false);
+        editor.onClick(player, FilterEditorHolder.CLEAR_SLOT, null, ClickType.LEFT);
+
+        assertThat(filters.read(hopper)).containsExactly(filter(Material.DIAMOND, Mode.ALLOW, Match.EXACT));
+        assertThat(player.getOpenInventory().getTopInventory()).isNotSameAs(editor.getInventory());
+    }
+
+    @Test
+    void anOpenEditorSavesNothingOnceAProtectionPluginDeniesTheHopper() {
+        Block hopper = hopperAt(0);
+        filters.write(hopper, List.of(filter(Material.DIAMOND, Mode.ALLOW, Match.EXACT)));
+        PlayerMock player = server.addPlayer();
+        FilterEditorHolder editor = openEditorOn(hopper, player);
+
+        server.getPluginManager().registerEvent(PlayerInteractEvent.class, new Listener() {}, EventPriority.HIGHEST,
+                (listener, event) -> ((PlayerInteractEvent) event).setUseInteractedBlock(Event.Result.DENY), MockBukkit.createMockPlugin(), true);
+        editor.onClick(player, FilterEditorHolder.CLEAR_SLOT, null, ClickType.LEFT);
+
+        assertThat(filters.read(hopper)).containsExactly(filter(Material.DIAMOND, Mode.ALLOW, Match.EXACT));
+        assertThat(player.getOpenInventory().getTopInventory()).isNotSameAs(editor.getInventory());
+    }
+
+    @Test
+    void anOpenEditorLeavesAReplacementHopperAlone() {
+        Block hopper = hopperAt(0);
+        filters.write(hopper, List.of(filter(Material.DIAMOND, Mode.ALLOW, Match.EXACT)));
+        PlayerMock player = server.addPlayer();
+        FilterEditorHolder editor = openEditorOn(hopper, player);
+
+        hopper.setType(Material.AIR);
+        hopper.setType(Material.HOPPER);
+        editor.onClick(player, 0, ItemStack.of(Material.STONE), ClickType.LEFT);
+
+        assertThat(filters.read(hopper)).isEmpty();
+        assertThat(player.getOpenInventory().getTopInventory()).isNotSameAs(editor.getInventory());
+    }
+
+    @Test
+    void anOpenEditorKeepsSavingWhileThePlayerMayEdit() {
+        Block hopper = hopperAt(0);
+        filters.write(hopper, List.of(filter(Material.DIAMOND, Mode.ALLOW, Match.EXACT)));
+        PlayerMock player = server.addPlayer();
+        FilterEditorHolder editor = openEditorOn(hopper, player);
+
+        editor.onClick(player, 9, ItemStack.of(Material.DIRT), ClickType.LEFT);
+        editor.onClick(player, 0, null, ClickType.SHIFT_LEFT);
+
+        assertThat(filters.read(hopper)).containsExactly(filter(Material.DIRT, Mode.DENY, Match.EXACT));
+        assertThat(player.getOpenInventory().getTopInventory()).isSameAs(editor.getInventory());
+    }
+
+    @Test
+    void sneakClickDeniedByAProtectionPluginAtHighestDoesNotOpenTheEditor() {
+        Block hopper = hopperAt(0);
+        PlayerMock player = server.addPlayer();
+        player.setSneaking(true);
+        server.getPluginManager().registerEvent(PlayerInteractEvent.class, new Listener() {}, EventPriority.HIGHEST,
+                (listener, event) -> ((PlayerInteractEvent) event).setUseInteractedBlock(Event.Result.DENY), MockBukkit.createMockPlugin(), true);
+
+        server.getPluginManager()
+                .callEvent(new PlayerInteractEvent(player, Action.RIGHT_CLICK_BLOCK, null, hopper, BlockFace.UP, EquipmentSlot.HAND));
+
+        // MockBukkit has no top inventory until one is opened.
+        assertThat(player.getOpenInventory().getTopInventory()).isNull();
+    }
+
+    private void setHopperFilters(boolean enabled) throws IOException {
+        plugin.getConfig().set("features.hopper-filters", enabled);
+        plugin.saveConfig();
+        plugin.reload();
+    }
+
+    @Test
+    void disablingHopperFiltersOnReloadDropsTheIndexAndDisplays() throws IOException {
+        Block hopper = hopperAt(0);
+        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
+        assertThat(filters.index().indexedCount()).isEqualTo(1);
+
+        setHopperFilters(false);
+
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.index().indexedCount()).isZero();
+        assertThat(filters.displays().displayCount()).isZero();
+        assertThat(world.getEntitiesByClass(ItemDisplay.class)).isEmpty();
+    }
+
+    @Test
+    void disabledHopperFiltersNeitherIndexNorSpawnDisplaysButKeepTheStoredFilters() throws IOException {
+        setHopperFilters(false);
+        Block hopper = hopperAt(0);
+        List<HopperFilter> stored = List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE));
+
+        filters.write(hopper, stored);
+        filters.chunkLoaded(hopper.getChunk());
+
+        assertThat(filters.read(hopper)).isEqualTo(stored);
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.index().indexedCount()).isZero();
+        assertThat(filters.displays().displayCount()).isZero();
+        assertThat(world.getEntitiesByClass(ItemDisplay.class)).isEmpty();
+    }
+
+    @Test
+    void enablingHopperFiltersOnReloadIndexesStoredFiltersAndSpawnsDisplays() throws IOException {
+        setHopperFilters(false);
+        Block hopper = hopperAt(0);
+        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
+
+        setHopperFilters(true);
+
+        assertThat(filters.index().get(hopper)).isNotNull();
+        assertThat(filters.index().indexedCount()).isEqualTo(1);
+        assertThat(filters.displays().displayCount()).isEqualTo(8);
+    }
+
+    @Test
     void breakingAHopperDropsItsIndexEntryAndDisplays() {
         Block hopper = hopperAt(0);
         filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
 
         server.getPluginManager().callEvent(new BlockBreakEvent(hopper, server.addPlayer()));
 
-        assertThat(filters.get(hopper)).isNull();
-        assertThat(filters.displayCount()).isZero();
+        assertThat(filters.index().get(hopper)).isNull();
+        assertThat(filters.displays().displayCount()).isZero();
     }
 }

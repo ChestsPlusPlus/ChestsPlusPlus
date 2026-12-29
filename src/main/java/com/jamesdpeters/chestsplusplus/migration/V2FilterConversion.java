@@ -13,7 +13,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -49,7 +48,7 @@ public final class V2FilterConversion {
         }
     }
 
-    private final class Job {
+    private static final class Job {
         final Audience sender;
         final boolean allWorlds;
         final boolean worldsAvailable;
@@ -92,6 +91,7 @@ public final class V2FilterConversion {
     }
 
     /** Finds the chunks off the main thread, then starts converting them. */
+    @SuppressWarnings("FutureReturnValueIgnored") // The callback handles a failed scan.
     public void start(Audience sender, List<World> worlds, boolean allWorlds) {
         if (isRunning()) {
             services.send(sender, Message.MIGRATE_FILTERS_RUNNING);
@@ -107,7 +107,6 @@ public final class V2FilterConversion {
         boolean worldsAvailable = pending.isEmpty()
                 && cleanup.chunks().stream().allMatch(ref -> plugin.getServer().getWorld(ref.world()) != null);
         Set<UUID> scannedWorlds = worlds.stream().map(World::getUID).collect(Collectors.toSet());
-        Executor mainThread = task -> plugin.getServer().getScheduler().runTask(plugin, task);
         CompletableFuture.supplyAsync(() -> targets(worlds, waiting)).whenCompleteAsync((targets, error) -> {
             if (thisRun != run) return;
             scanning = false;
@@ -118,7 +117,7 @@ public final class V2FilterConversion {
             }
             job = new Job(sender, targets, filters.converted(), allWorlds, worldsAvailable, scannedWorlds);
             report(sender, Message.MIGRATE_FILTERS_STARTED, Messages.text("chunks", targets.size()));
-        }, mainThread);
+        }, services.mainThread()::nextTick);
     }
 
     private static List<Target> targets(List<World> worlds, Set<V2Cleanup.ChunkRef> waiting) {
@@ -133,6 +132,7 @@ public final class V2FilterConversion {
         return new ArrayList<>(targets);
     }
 
+    @SuppressWarnings("FutureReturnValueIgnored") // Paper's chunk futures don't fail.
     public void cancel(Audience sender) {
         Job current = job;
         if (scanning) {

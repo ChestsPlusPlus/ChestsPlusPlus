@@ -6,24 +6,20 @@ import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
 import com.jamesdpeters.chestsplusplus.model.GroupType;
 import com.jamesdpeters.chestsplusplus.persistence.Persistence;
 import com.jamesdpeters.chestsplusplus.testing.PluginTestBase;
+import com.jamesdpeters.chestsplusplus.testing.WallSigns;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.List;
 import java.util.function.BooleanSupplier;
-import net.kyori.adventure.text.Component;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
-import org.bukkit.block.BlockFace;
 import org.bukkit.block.Container;
-import org.bukkit.block.data.type.WallSign;
-import org.bukkit.block.sign.Side;
 import org.bukkit.entity.Item;
+import org.bukkit.entity.ItemDisplay;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
-import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.inventory.HopperInventorySearchEvent;
 import org.bukkit.event.inventory.HopperInventorySearchEvent.ContainerType;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
@@ -51,15 +47,8 @@ class HopperBridgeIntegrationTest extends PluginTestBase {
     }
 
     private ChestLinkGroup link(Block block, String name) {
-        Block sign = block.getRelative(BlockFace.NORTH);
-        sign.setType(Material.OAK_WALL_SIGN);
-        WallSign data = (WallSign) sign.getBlockData();
-        data.setFacing(BlockFace.NORTH);
-        sign.setBlockData(data);
-        server.getPluginManager()
-                .callEvent(new SignChangeEvent(sign, alice,
-                        List.of(Component.text("[ChestLink]"), Component.text(name), Component.empty(), Component.empty()), Side.FRONT));
-        return (ChestLinkGroup) plugin.services().groups().find(GroupType.CHESTLINK, alice.getUniqueId(), name);
+        WallSigns.write(alice, block, "[ChestLink]", name);
+        return (ChestLinkGroup) services().groups().find(GroupType.CHESTLINK, alice.getUniqueId(), name);
     }
 
     /** MockBukkit reports every block inventory's location as 0,5,0, so the linked chest has to sit there. */
@@ -98,6 +87,20 @@ class HopperBridgeIntegrationTest extends PluginTestBase {
         assertThat(event.isCancelled()).isTrue();
         assertThat(group.inventory().contains(Material.DIRT, 1)).isTrue();
         assertThat(dropper.contains(Material.DIRT, 2)).isTrue();
+    }
+
+    @Test
+    void dropperPushRefreshesTheDisplay() {
+        Inventory dropper = inventoryOf(place(Material.DROPPER, 2));
+        dropper.addItem(new ItemStack(Material.DIRT, 3));
+        // Linking queues its own display update; let it run first so it can't show the pushed item.
+        server.getScheduler().performTicks(10);
+
+        push(dropper, new ItemStack(Material.DIRT));
+        server.getScheduler().performTicks(10);
+
+        assertThat(world.getEntitiesByClass(ItemDisplay.class)).singleElement()
+                .satisfies(display -> assertThat(display.getItemStack().getType()).isEqualTo(Material.DIRT));
     }
 
     @Test
@@ -159,7 +162,7 @@ class HopperBridgeIntegrationTest extends PluginTestBase {
 
         assertThat(group.inventory().contains(Material.OAK_PLANKS, 4)).isTrue();
         assertThat(inventoryOf(chest).isEmpty()).isTrue();
-        assertThat(plugin.services().groupStore().isDirty(group)).isTrue();
+        assertThat(storage().groupStore().isDirty(group)).isTrue();
     }
 
     @Test
@@ -177,8 +180,36 @@ class HopperBridgeIntegrationTest extends PluginTestBase {
     }
 
     @Test
+    void whileChestLinksAreDisabledNothingMovesInOrOut() {
+        group.inventory().addItem(new ItemStack(Material.EMERALD, 2));
+        Block hopper = world.getBlockAt(0, 4, 0);
+        hopper.setType(Material.HOPPER);
+        Inventory dropper = inventoryOf(place(Material.DROPPER, 2));
+        dropper.addItem(new ItemStack(Material.DIRT, 3));
+        Inventory crafter = inventoryOf(place(Material.CRAFTER, 4));
+        reconfigure("features.chestlinks", false);
+
+        for (ContainerType type : ContainerType.values()) {
+            HopperInventorySearchEvent search = new HopperInventorySearchEvent(inventoryOf(chest), type, hopper, chest);
+            server.getPluginManager().callEvent(search);
+            assertThat(search.getInventory()).isNull();
+        }
+        assertThat(push(dropper, new ItemStack(Material.DIRT)).isCancelled()).isTrue();
+        assertThat(push(crafter, new ItemStack(Material.OAK_PLANKS, 4)).isCancelled()).isTrue();
+        server.getScheduler().performTicks(1);
+
+        assertThat(dropper.contains(Material.DIRT, 3)).isTrue();
+        assertThat(group.inventory().contains(Material.DIRT)).isFalse();
+        assertThat(group.inventory().contains(Material.EMERALD, 2)).isTrue();
+        assertThat(inventoryOf(chest).isEmpty()).isTrue();
+
+        reconfigure("features.chestlinks", true);
+        search(hopper, ContainerType.SOURCE);
+    }
+
+    @Test
     void idleHopperDoesNotSaveTheGroupButATransferWithoutAMoveEventDoes() throws InterruptedException {
-        Persistence persistence = plugin.services().persistence();
+        Persistence persistence = storage().persistence();
         Block hopper = world.getBlockAt(0, 4, 0);
         hopper.setType(Material.HOPPER);
         persistence.flush();

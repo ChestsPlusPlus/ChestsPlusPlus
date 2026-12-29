@@ -3,13 +3,14 @@ package com.jamesdpeters.chestsplusplus.migration;
 import com.jamesdpeters.chestsplusplus.ChestsPlusPlus;
 import com.jamesdpeters.chestsplusplus.core.BlockPos;
 import com.jamesdpeters.chestsplusplus.display.DisplayService;
-import com.jamesdpeters.chestsplusplus.link.LinkService;
+import com.jamesdpeters.chestsplusplus.link.Handlers;
 import com.jamesdpeters.chestsplusplus.migration.V2PendingLocations.LocationRow;
 import com.jamesdpeters.chestsplusplus.model.GroupRegistry;
 import com.jamesdpeters.chestsplusplus.model.Node;
 import com.jamesdpeters.chestsplusplus.model.NodeIndex;
 import com.jamesdpeters.chestsplusplus.model.StorageGroup;
-import com.jamesdpeters.chestsplusplus.persistence.GroupStore;
+import com.jamesdpeters.chestsplusplus.persistence.Persistence;
+import java.util.List;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.bukkit.Chunk;
@@ -32,8 +33,8 @@ public final class V2LocationRecovery implements Listener {
     private final V2PendingLocations pending;
     private final GroupRegistry groups;
     private final NodeIndex nodes;
-    private final GroupStore groupStore;
-    private final LinkService links;
+    private final Persistence persistence;
+    private final Handlers handlers;
     private final DisplayService displays;
     private final V2Cleanup cleanup;
     private final V2WorldCleanup worldCleanup;
@@ -58,9 +59,9 @@ public final class V2LocationRecovery implements Listener {
 
     public void finish(Chunk chunk) {
         if (pending.isEmpty()) return;
-        for (LocationRow row : pending.all()) {
-            if (!row.worldName().equals(chunk.getWorld().getName()) || row.x() >> 4 != chunk.getX() || row.z() >> 4 != chunk.getZ()) continue;
-            attach(row, chunk);
+        World world = chunk.getWorld();
+        for (String id : List.of(world.getName(), world.getKey().asString())) {
+            for (LocationRow row : pending.inChunk(id, chunk.getChunkKey())) attach(row, chunk);
         }
     }
 
@@ -83,18 +84,20 @@ public final class V2LocationRecovery implements Listener {
             return;
         }
         Block block = chunk.getBlock(row.x() & 15, row.y(), row.z() & 15);
-        var handler = links.handler(group.type());
-        if (nodes.get(pos) != null || cleanup.wasImported(pos) || handler == null || !handler.isValidBlock(block)) {
+        if (nodes.get(pos) != null || cleanup.wasImported(pos) || !handlers.of(group).isValidBlock(block)) {
             discard(row, "block is stale or already claimed");
             return;
         }
+        // One unit, so a retry can never commit the pending row's removal without the node it became.
         Node node = new Node(pos, BlockFace.NORTH, group.id());
-        nodes.put(node);
-        groupStore.markDirty(group);
-        cleanup.add(pos);
-        pending.remove(row);
+        persistence.together(() -> {
+            nodes.put(node);
+            groups.changed(group);
+            cleanup.add(pos);
+            pending.remove(row);
+        });
         worldCleanup.finish(chunk);
-        displays.nodeAdded(nodes.get(pos));
+        displays.nodeAdded(node);
         log.info("Recovered v2 location {} for group {}", pos, group.id());
     }
 

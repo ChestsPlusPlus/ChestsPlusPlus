@@ -17,6 +17,7 @@ import com.jamesdpeters.chestsplusplus.persistence.GroupStore;
 import com.jamesdpeters.chestsplusplus.persistence.GroupStore.GroupRow;
 import com.jamesdpeters.chestsplusplus.persistence.GroupStore.GroupSnapshot;
 import com.jamesdpeters.chestsplusplus.persistence.GroupStore.MemberRow;
+import com.jamesdpeters.chestsplusplus.persistence.Persistence;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -45,6 +46,7 @@ public final class V2Importer {
     private final NodeIndex nodes;
     private final TrustService trust;
     private final GroupStore groupStore;
+    private final Persistence persistence;
     private final V2Cleanup cleanup;
     private final WorldUids worlds;
     private final MigrationState state;
@@ -58,17 +60,10 @@ public final class V2Importer {
         if (state.importCompleted())
             return new ImportReport(apply, List.of("The one-time v2 import is complete; pending locations recover automatically."));
         Run run = new Run(data, apply);
-        ImportReport report;
-        try {
-            report = run.execute();
-        } catch (RuntimeException e) {
-            if (apply) run.rollback();
-            throw e;
-        }
-        if (apply) {
-            state.completeImport();
-            displayImported(run.adopted);
-        }
+        if (!apply) return run.execute();
+        // One unit, so the completion marker never commits without every group, node and bookkeeping row it vouches for.
+        ImportReport report = persistence.together(run::apply);
+        displayImported(run.adopted);
         return report;
     }
 
@@ -102,10 +97,21 @@ public final class V2Importer {
             this.report = new ImportReport(apply, data.problems());
         }
 
+        ImportReport apply() {
+            try {
+                execute();
+            } catch (RuntimeException e) {
+                rollback();
+                throw e;
+            }
+            state.completeImport();
+            return report;
+        }
+
         ImportReport execute() {
             data.groups().forEach(this::importGroup);
             data.parties().forEach(this::importParty);
-            newGroups.keySet().forEach(this::checkLimit);
+            newGroups.forEach(this::checkLimit);
             return report;
         }
 
@@ -208,10 +214,10 @@ public final class V2Importer {
             }
         }
 
-        private void checkLimit(OwnerType key) {
+        private void checkLimit(OwnerType key, int added) {
             Settings.Limits limits = settings.get().limits();
             int limit = key.type().pick(limits.chestlinkDefault(), limits.autocraftDefault());
-            int count = groups.ownedBy(key.owner(), key.type()).size() + (apply ? 0 : newGroups.get(key));
+            int count = groups.ownedBy(key.owner(), key.type()).size() + (apply ? 0 : added);
             if (limit >= 0 && count > limit) report.overLimit(PlayerNames.of(key.owner()), key.type(), count, limit);
         }
 
@@ -219,11 +225,7 @@ public final class V2Importer {
             for (long id : adopted) {
                 StorageGroup group = groups.byId(id);
                 nodes.removeGroup(id);
-                pending.removeGroup(id);
-                if (group != null) {
-                    groups.remove(group);
-                    groupStore.markDirty(group);
-                }
+                if (group != null) groups.remove(group);
             }
             addedBlocks.forEach(cleanup::forget);
             addedTrust.forEach(party -> party.members().forEach(member -> trust.untrust(party.owner(), member)));

@@ -12,6 +12,11 @@ CREATE TABLE groups (
   v2_source   TEXT
 );
 
+CREATE TABLE id_high_water (
+  kind TEXT    PRIMARY KEY,
+  id   INTEGER NOT NULL
+);
+
 CREATE TABLE group_members (
   group_id INTEGER NOT NULL REFERENCES groups ON DELETE CASCADE,
   member   BLOB    NOT NULL,
@@ -48,4 +53,13 @@ CREATE TABLE v2_blocks (
 CREATE TABLE migration_state (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+
+CREATE TABLE v2_pending_locations (
+  group_id  INTEGER NOT NULL REFERENCES groups ON DELETE CASCADE,
+  world_name TEXT NOT NULL,
+  x INTEGER NOT NULL,
+  y INTEGER NOT NULL,
+  z INTEGER NOT NULL,
+  PRIMARY KEY (group_id, world_name, x, y, z)
 );

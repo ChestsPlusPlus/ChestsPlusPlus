@@ -5,23 +5,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
 import com.jamesdpeters.chestsplusplus.model.GroupType;
 import com.jamesdpeters.chestsplusplus.testing.PluginTestBase;
+import com.jamesdpeters.chestsplusplus.testing.WallSigns;
 import io.papermc.paper.event.entity.ItemTransportingEntityValidateTargetEvent;
-import java.io.IOException;
-import java.util.List;
 import java.util.UUID;
-import net.kyori.adventure.text.Component;
 import org.bukkit.GameEvent;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
-import org.bukkit.block.BlockFace;
 import org.bukkit.block.Container;
-import org.bukkit.block.data.type.WallSign;
-import org.bukkit.block.sign.Side;
 import org.bukkit.entity.CopperGolem;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
-import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.world.GenericGameEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
@@ -44,15 +39,8 @@ class GolemBridgeIntegrationTest extends PluginTestBase {
     }
 
     private ChestLinkGroup link(Block block, String name) {
-        Block sign = block.getRelative(BlockFace.NORTH);
-        sign.setType(Material.OAK_WALL_SIGN);
-        WallSign data = (WallSign) sign.getBlockData();
-        data.setFacing(BlockFace.NORTH);
-        sign.setBlockData(data);
-        server.getPluginManager()
-                .callEvent(new SignChangeEvent(sign, alice,
-                        List.of(Component.text("[ChestLink]"), Component.text(name), Component.empty(), Component.empty()), Side.FRONT));
-        return (ChestLinkGroup) plugin.services().groups().find(GroupType.CHESTLINK, alice.getUniqueId(), name);
+        WallSigns.write(alice, block, "[ChestLink]", name);
+        return (ChestLinkGroup) services().groups().find(GroupType.CHESTLINK, alice.getUniqueId(), name);
     }
 
     private Block place(Material type, int x) {
@@ -81,8 +69,12 @@ class GolemBridgeIntegrationTest extends PluginTestBase {
     }
 
     private CopperGolem golemBeside(Block block, CopperGolem.State state, ItemStack held) {
+        return golemAt(block.getLocation().clone().add(0.5, 0, 1.5), state, held);
+    }
+
+    private CopperGolem golemAt(Location location, CopperGolem.State state, ItemStack held) {
         StatefulGolem golem = new StatefulGolem(server);
-        golem.setLocation(block.getLocation().clone().add(0.5, 0, 1.5));
+        golem.setLocation(location);
         server.registerEntity(golem);
         golem.setGolemState(state);
         golem.getEquipment().setItemInMainHand(held);
@@ -99,14 +91,19 @@ class GolemBridgeIntegrationTest extends PluginTestBase {
         server.getPluginManager().callEvent(new GenericGameEvent(type, block.getLocation(), null, 16, false));
     }
 
-    private void disableGolems() {
-        plugin.getConfig().set("features.copper-golems", false);
-        plugin.saveConfig();
-        try {
-            plugin.reload();
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
-        }
+    @Test
+    void golemsAreTurnedAwayWhileChestLinksAreDisabled() {
+        Block chest = place(Material.COPPER_CHEST, 0);
+        ChestLinkGroup group = link(chest, "src");
+        group.inventory().addItem(new ItemStack(Material.COBBLESTONE, 3));
+        CopperGolem golem = golemBeside(chest, CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
+        reconfigure("features.chestlinks", false);
+
+        assertThat(validate(golem, chest)).isFalse();
+        gameEvent(GameEvent.CONTAINER_OPEN, chest);
+
+        assertThat(golem.getEquipment().getItemInMainHand().isEmpty()).isTrue();
+        assertThat(group.inventory().contains(Material.COBBLESTONE, 3)).isTrue();
     }
 
     @Test
@@ -162,10 +159,47 @@ class GolemBridgeIntegrationTest extends PluginTestBase {
         group.inventory().addItem(new ItemStack(Material.COBBLESTONE, 40));
         CopperGolem golem = golemBeside(chest, CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
 
+        assertThat(validate(golem, chest)).isTrue();
         gameEvent(GameEvent.CONTAINER_OPEN, chest);
 
         assertThat(golem.getEquipment().getItemInMainHand()).isEqualTo(new ItemStack(Material.COBBLESTONE, GolemBridge.LOAD));
         assertThat(ChestLinkService.itemCount(group)).isEqualTo(40 - GolemBridge.LOAD);
+    }
+
+    @Test
+    void synchronousOpenWaitsForTheNamedGolemsInteractionState() {
+        Block chest = place(Material.COPPER_CHEST, 0);
+        ChestLinkGroup group = link(chest, "src");
+        group.inventory().addItem(new ItemStack(Material.COBBLESTONE, 3));
+        CopperGolem opener = golemBeside(chest, CopperGolem.State.IDLE, ItemStack.empty());
+        CopperGolem neighbour = golemBeside(chest, CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
+        assertThat(validate(neighbour, chest)).isTrue();
+        assertThat(validate(opener, chest)).isTrue();
+
+        server.getPluginManager().callEvent(new GenericGameEvent(GameEvent.CONTAINER_OPEN, chest.getLocation(), opener, 16, false));
+        opener.setGolemState(CopperGolem.State.GETTING_NO_ITEM);
+        server.getScheduler().performOneTick();
+
+        assertThat(opener.getEquipment().getItemInMainHand()).isEqualTo(new ItemStack(Material.COBBLESTONE, 3));
+        assertThat(neighbour.getEquipment().getItemInMainHand().isEmpty()).isTrue();
+        assertThat(group.inventory().isEmpty()).isTrue();
+    }
+
+    @Test
+    void changingTargetsBeforeTheNextTickPreventsTransfer() {
+        Block chest = place(Material.COPPER_CHEST, 0);
+        ChestLinkGroup group = link(chest, "src");
+        group.inventory().addItem(new ItemStack(Material.DIAMOND, 3));
+        CopperGolem opener = golemBeside(chest, CopperGolem.State.IDLE, ItemStack.empty());
+        assertThat(validate(opener, chest)).isTrue();
+
+        server.getPluginManager().callEvent(new GenericGameEvent(GameEvent.CONTAINER_OPEN, chest.getLocation(), opener, 16, false));
+        assertThat(validate(opener, place(Material.COPPER_CHEST, 1))).isTrue();
+        opener.setGolemState(CopperGolem.State.GETTING_NO_ITEM);
+        server.getScheduler().performOneTick();
+
+        assertThat(opener.getEquipment().getItemInMainHand().isEmpty()).isTrue();
+        assertThat(group.inventory().contains(Material.DIAMOND, 3)).isTrue();
     }
 
     @Test
@@ -174,10 +208,100 @@ class GolemBridgeIntegrationTest extends PluginTestBase {
         ChestLinkGroup group = link(chest, "dst");
         CopperGolem golem = golemBeside(chest, CopperGolem.State.DROPPING_ITEM, new ItemStack(Material.DIRT, 16));
 
+        assertThat(validate(golem, chest)).isTrue();
         gameEvent(GameEvent.CONTAINER_OPEN, chest);
 
         assertThat(golem.getEquipment().getItemInMainHand().isEmpty()).isTrue();
         assertThat(group.inventory().contains(Material.DIRT, 16)).isTrue();
+    }
+
+    @Test
+    void aGolemWhoseTargetWasRevokedGetsNothing() {
+        Block chest = place(Material.COPPER_CHEST, 0);
+        ChestLinkGroup group = link(chest, "src");
+        group.inventory().addItem(new ItemStack(Material.DIAMOND, 32));
+        CopperGolem golem = golemBeside(chest, CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
+        assertThat(validate(golem, chest)).isTrue();
+        server.getPluginManager().registerEvent(ItemTransportingEntityValidateTargetEvent.class, new Listener() {}, EventPriority.HIGHEST,
+                (listener, event) -> {
+                    if (event instanceof ItemTransportingEntityValidateTargetEvent validate && validate.getBlock().equals(chest))
+                        validate.setAllowed(false);
+                }, plugin);
+
+        assertThat(validate(golem, chest)).isFalse();
+        gameEvent(GameEvent.CONTAINER_OPEN, chest);
+
+        assertThat(golem.getEquipment().getItemInMainHand().isEmpty()).isTrue();
+        assertThat(group.inventory().contains(Material.DIAMOND, 32)).isTrue();
+    }
+
+    @Test
+    void rejectingAnotherCandidatePreservesTheAllowedTarget() {
+        Block chest = place(Material.COPPER_CHEST, 0);
+        Block rejected = place(Material.COPPER_CHEST, 2);
+        ChestLinkGroup group = link(chest, "src");
+        group.inventory().addItem(new ItemStack(Material.DIAMOND, 32));
+        link(rejected, "empty");
+        CopperGolem golem = golemBeside(chest, CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
+
+        assertThat(validate(golem, chest)).isTrue();
+        assertThat(validate(golem, rejected)).isFalse();
+        gameEvent(GameEvent.CONTAINER_OPEN, chest);
+
+        assertThat(golem.getEquipment().getItemInMainHand()).isEqualTo(new ItemStack(Material.DIAMOND, GolemBridge.LOAD));
+    }
+
+    @Test
+    void aNearerGolemTheBlockRefusedGetsNothing() {
+        Block chest = place(Material.COPPER_CHEST, 0);
+        ChestLinkGroup group = link(chest, "src");
+        group.inventory().addItem(new ItemStack(Material.DIAMOND, 32));
+        CopperGolem opener = golemAt(new Location(world, -0.8, 64, 0.5), CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
+        CopperGolem refused = golemAt(new Location(world, 1.3, 64, 1.2), CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
+        server.getPluginManager().registerEvent(ItemTransportingEntityValidateTargetEvent.class, new Listener() {}, EventPriority.LOW,
+                (listener, event) -> {
+                    if (event instanceof ItemTransportingEntityValidateTargetEvent validate && validate.getEntity().equals(refused))
+                        validate.setAllowed(false);
+                }, plugin);
+
+        assertThat(validate(opener, chest)).isTrue();
+        assertThat(validate(refused, chest)).isFalse();
+        gameEvent(GameEvent.CONTAINER_OPEN, chest);
+
+        assertThat(refused.getEquipment().getItemInMainHand().isEmpty()).isTrue();
+        assertThat(opener.getEquipment().getItemInMainHand()).isEqualTo(new ItemStack(Material.DIAMOND, GolemBridge.LOAD));
+    }
+
+    @Test
+    void aGolemDeliveringToTheNextChestKeepsItsLoad() {
+        Block diamonds = place(Material.CHEST, 0);
+        Block iron = place(Material.CHEST, 1);
+        ChestLinkGroup group = link(diamonds, "diamonds");
+        group.inventory().addItem(new ItemStack(Material.DIAMOND, 1));
+        CopperGolem opener = golemAt(new Location(world, -0.8, 64, 0.5), CopperGolem.State.DROPPING_ITEM, new ItemStack(Material.DIAMOND, 16));
+        CopperGolem neighbour = golemAt(new Location(world, 1.3, 64, 1.2), CopperGolem.State.DROPPING_ITEM, new ItemStack(Material.IRON_INGOT, 16));
+
+        assertThat(validate(opener, diamonds)).isTrue();
+        assertThat(validate(neighbour, iron)).isTrue();
+        gameEvent(GameEvent.CONTAINER_OPEN, diamonds);
+
+        assertThat(neighbour.getEquipment().getItemInMainHand()).isEqualTo(new ItemStack(Material.IRON_INGOT, 16));
+        assertThat(group.inventory().contains(Material.IRON_INGOT)).isFalse();
+        assertThat(group.inventory().contains(Material.DIAMOND, 17)).isTrue();
+    }
+
+    @Test
+    void aGolemThatChoseANearerUnlinkedChestIsLeftAlone() {
+        Block linked = place(Material.COPPER_CHEST, 0);
+        Block unlinked = place(Material.COPPER_CHEST, 1);
+        link(linked, "src").inventory().addItem(new ItemStack(Material.COBBLESTONE, 40));
+        CopperGolem golem = golemBeside(linked, CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
+
+        assertThat(validate(golem, linked)).isTrue();
+        assertThat(validate(golem, unlinked)).isTrue();
+        gameEvent(GameEvent.CONTAINER_OPEN, linked);
+
+        assertThat(golem.getEquipment().getItemInMainHand().isEmpty()).isTrue();
     }
 
     @Test
@@ -208,7 +332,7 @@ class GolemBridgeIntegrationTest extends PluginTestBase {
     void disabledFeatureTurnsGolemsAwayAndHandsNothingOver() {
         Block chest = place(Material.COPPER_CHEST, 0);
         link(chest, "src").inventory().addItem(new ItemStack(Material.COBBLESTONE, 40));
-        disableGolems();
+        reconfigure("features.copper-golems", false);
         CopperGolem golem = golemBeside(chest, CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
 
         assertThat(validate(golem, chest)).isFalse();

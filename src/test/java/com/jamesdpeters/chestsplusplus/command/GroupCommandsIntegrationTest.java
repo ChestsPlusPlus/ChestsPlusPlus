@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.jamesdpeters.chestsplusplus.autocraft.RecipeEditorHolder;
 import com.jamesdpeters.chestsplusplus.core.BlockPos;
+import com.jamesdpeters.chestsplusplus.link.GroupActions;
 import com.jamesdpeters.chestsplusplus.link.LinkService;
 import com.jamesdpeters.chestsplusplus.model.AutoCraftGroup;
 import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
@@ -11,11 +12,13 @@ import com.jamesdpeters.chestsplusplus.model.GroupType;
 import com.jamesdpeters.chestsplusplus.model.SortMode;
 import com.jamesdpeters.chestsplusplus.model.StorageGroup;
 import com.jamesdpeters.chestsplusplus.testing.CommandHostPlugin;
+import com.jamesdpeters.chestsplusplus.testing.DeferredProfileServer;
 import com.jamesdpeters.chestsplusplus.testing.PluginTestBase;
 import com.jamesdpeters.chestsplusplus.ui.UiService;
 import com.jamesdpeters.chestsplusplus.ui.menu.PaginatedMenu;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import org.bukkit.Material;
@@ -27,13 +30,20 @@ import org.bukkit.inventory.ItemStack;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockbukkit.mockbukkit.MockBukkit;
+import org.mockbukkit.mockbukkit.ServerMock;
 import org.mockbukkit.mockbukkit.entity.PlayerMock;
 
 class GroupCommandsIntegrationTest extends PluginTestBase {
 
+    private final DeferredProfileServer profiles = new DeferredProfileServer();
     private World world;
     private PlayerMock alice;
     private PlayerMock bob;
+
+    @Override
+    protected ServerMock createServer() {
+        return MockBukkit.mock(profiles);
+    }
 
     @BeforeEach
     void setUp() {
@@ -47,10 +57,10 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
     private ChestLinkGroup create(PlayerMock owner, String name, int x) {
         Block block = world.getBlockAt(x, 64, 0);
         block.setType(Material.CHEST);
-        LinkService links = plugin.services().get(LinkService.class);
+        LinkService links = links();
         links.link(owner, GroupType.CHESTLINK, name, block, BlockFace.NORTH, true);
         drain(owner);
-        return (ChestLinkGroup) plugin.services().groups().find(GroupType.CHESTLINK, owner.getUniqueId(), name);
+        return (ChestLinkGroup) services().groups().find(GroupType.CHESTLINK, owner.getUniqueId(), name);
     }
 
     private static List<String> drain(PlayerMock player) {
@@ -69,7 +79,7 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
     void listShowsOwnAndTrustedGroupsWithReferences() {
         create(alice, "ores", 0);
         create(bob, "wood", 2);
-        plugin.services().trust().trust(bob.getUniqueId(), alice.getUniqueId());
+        services().trust().trust(bob.getUniqueId(), alice.getUniqueId());
 
         List<String> lines = run(alice, "cl list");
 
@@ -81,7 +91,7 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
         ChestLinkGroup group = create(alice, "ores", 0);
 
         assertThat(run(bob, "cl rename Alice:ores mine")).anyMatch(l -> l.contains("don't have access"));
-        group.setPublic(true);
+        services().groups().setPublic(group, true);
         assertThat(run(bob, "cl rename Alice:ores mine")).anyMatch(l -> l.contains("Only the owner"));
 
         run(alice, "cl rename ores metals");
@@ -91,13 +101,13 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
         assertThat(group.isPublic()).isFalse();
         run(alice, "cl sort metals amount_desc");
         assertThat(group.sortMode()).isEqualTo(SortMode.AMOUNT_DESC);
-        assertThat(plugin.services().groupStore().isDirty(group)).isTrue();
+        assertThat(storage().groupStore().isDirty(group)).isTrue();
     }
 
     @Test
     void quotedNamesCanHaveSpaces() {
         ChestLinkGroup group = create(alice, "ores", 0);
-        group.setPublic(true);
+        services().groups().setPublic(group, true);
 
         run(alice, "cl rename ores \"Iron Ore\"");
         assertThat(group.name()).isEqualTo("Iron Ore");
@@ -113,10 +123,10 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
                 StorageGroup group;
                 if (type == GroupType.CHESTLINK) group = create(owner, "Iron Ore", owner == alice ? 0 : 2);
                 else {
-                    group = new AutoCraftGroup(plugin.services().groups().nextId(), owner.getUniqueId(), "Iron Ore", 0);
-                    plugin.services().groups().add(group);
+                    group = new AutoCraftGroup(services().groups().nextId(), owner.getUniqueId(), "Iron Ore", 0);
+                    services().groups().add(group);
                 }
-                group.setPublic(true);
+                services().groups().setPublic(group, true);
             }
             server.dispatchCommand(alice, type == GroupType.CHESTLINK ? "cl list" : "ac list");
             List<String> commands = new ArrayList<>();
@@ -124,7 +134,7 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
             while ((message = alice.nextComponentMessage()) != null) collectCommands(message, commands);
             assertThat(commands).hasSize(2);
             for (String command : commands) {
-                StorageGroup expected = plugin.services().groups().find(type,
+                StorageGroup expected = services().groups().find(type,
                         command.contains("Bob:") ? bob.getUniqueId() : alice.getUniqueId(), "Iron Ore");
                 assertThat(command).contains("\"");
                 assertThat(server.dispatchCommand(alice, command.substring(1))).isTrue();
@@ -153,13 +163,86 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
         assertThat(group.members()).isEmpty();
 
         run(alice, "cpp trust add Bob");
-        assertThat(plugin.services().trust().isTrusted(alice.getUniqueId(), bob.getUniqueId())).isTrue();
+        assertThat(services().trust().isTrusted(alice.getUniqueId(), bob.getUniqueId())).isTrue();
         assertThat(run(alice, "cpp trust list")).anyMatch(l -> l.contains("Bob"));
         run(bob, "cl open Alice:ores");
         assertThat(bob.getOpenInventory().getTopInventory()).isSameAs(group.inventory());
         run(alice, "cpp trust remove Bob");
-        assertThat(plugin.services().trust().isTrusted(alice.getUniqueId(), bob.getUniqueId())).isFalse();
+        assertThat(services().trust().isTrusted(alice.getUniqueId(), bob.getUniqueId())).isFalse();
         assertThat(run(alice, "cpp trust add Alice")).anyMatch(l -> l.contains("yourself"));
+    }
+
+    @Test
+    void addingAnExistingMemberOrRemovingANonMemberIsRefused() {
+        ChestLinkGroup group = create(alice, "ores", 0);
+        run(alice, "cl members add ores Bob");
+
+        assertThat(run(alice, "cl members add ores Bob")).anyMatch(l -> l.contains("Bob is already a member of ores"))
+                .noneMatch(l -> l.contains("Added"));
+        assertThat(group.members()).containsExactly(bob.getUniqueId());
+
+        run(alice, "cl members remove ores Bob");
+        assertThat(run(alice, "cl members remove ores Bob")).anyMatch(l -> l.contains("Bob isn't a member of ores"))
+                .noneMatch(l -> l.contains("Removed"));
+    }
+
+    @Test
+    void refusedMemberChangesSkipTheFollowUp() {
+        ChestLinkGroup group = create(alice, "ores", 0);
+        GroupActions actions = features().actions();
+        List<String> followUps = new ArrayList<>();
+
+        actions.removeMember(alice, group, "Bob", () -> followUps.add("remove"));
+        actions.addMember(alice, group, "Bob", () -> followUps.add("add"));
+        actions.addMember(alice, group, "Bob", () -> followUps.add("add again"));
+
+        assertThat(followUps).containsExactly("add");
+    }
+
+    private void finishLookup(String name, UUID id) {
+        profiles.resolve(name, id);
+        server.getScheduler().performOneTick();
+    }
+
+    @Test
+    void memberLookupOfUncachedNameAddsMemberOnceItFinishes() {
+        ChestLinkGroup group = create(alice, "ores", 0);
+        UUID carol = UUID.randomUUID();
+
+        assertThat(run(alice, "cl members add ores Carol")).anyMatch(l -> l.contains("Looking up"));
+        assertThat(group.members()).isEmpty();
+        finishLookup("Carol", carol);
+
+        assertThat(group.members()).containsExactly(carol);
+        assertThat(drain(alice)).anyMatch(l -> l.contains("Added Carol"));
+    }
+
+    @Test
+    void memberAddFinishingAfterGroupRemovalChangesNothing() {
+        ChestLinkGroup group = create(alice, "ores", 0);
+        UUID carol = UUID.randomUUID();
+
+        run(alice, "cl members add ores Carol");
+        run(alice, "cl remove ores");
+        finishLookup("Carol", carol);
+
+        assertThat(group.members()).isEmpty();
+        assertThat(services().groups().memberOf(carol)).isEmpty();
+        assertThat(drain(alice)).anyMatch(l -> l.contains("No group named ores")).noneMatch(l -> l.contains("Added"));
+    }
+
+    @Test
+    void memberRemoveFinishingAfterGroupRemovalChangesNothing() {
+        ChestLinkGroup group = create(alice, "ores", 0);
+        UUID carol = UUID.randomUUID();
+        links().addMember(group, carol);
+
+        run(alice, "cl members remove ores Carol");
+        run(alice, "cl remove ores");
+        finishLookup("Carol", carol);
+
+        assertThat(group.members()).containsExactly(carol);
+        assertThat(drain(alice)).anyMatch(l -> l.contains("No group named ores")).noneMatch(l -> l.contains("Removed"));
     }
 
     @Test
@@ -169,8 +252,8 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
 
         run(alice, "cl remove ores");
 
-        assertThat(plugin.services().groups().byId(group.id())).isNull();
-        assertThat(plugin.services().nodes().get(BlockPos.of(world.getBlockAt(0, 64, 0)))).isNull();
+        assertThat(services().groups().byId(group.id())).isNull();
+        assertThat(services().nodes().get(BlockPos.of(world.getBlockAt(0, 64, 0)))).isNull();
         assertThat(world.getEntitiesByClass(Item.class)).anyMatch(i -> i.getItemStack().getType() == Material.COAL);
     }
 
@@ -186,7 +269,7 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
     @Test
     void gridOpensGroupOnLeftClickAndReturnsAfterwards() {
         ChestLinkGroup group = create(alice, "ores", 0);
-        UiService ui = plugin.services().get(UiService.class);
+        UiService ui = features().ui();
 
         PaginatedMenu menu = ui.openGrid(alice, GroupType.CHESTLINK);
         assertThat(alice.getOpenInventory().getTopInventory()).isSameAs(menu.getInventory());
@@ -203,10 +286,10 @@ class GroupCommandsIntegrationTest extends PluginTestBase {
     void hubSearchFiltersByNameAndOwner() {
         create(alice, "ores", 0);
         create(alice, "wood", 2);
-        UiService ui = plugin.services().get(UiService.class);
+        UiService ui = features().ui();
 
-        assertThat(ui.hubGroups(alice, GroupType.CHESTLINK, "OR")).extracting(g -> g.name()).containsExactly("ores");
-        assertThat(ui.hubGroups(alice, GroupType.CHESTLINK, "alice")).hasSize(2);
-        assertThat(ui.hubGroups(bob, GroupType.CHESTLINK, "")).isEmpty();
+        assertThat(ui.hubGroups(alice, GroupType.CHESTLINK, "OR").groups()).extracting(g -> g.name()).containsExactly("ores");
+        assertThat(ui.hubGroups(alice, GroupType.CHESTLINK, "alice").groups()).hasSize(2);
+        assertThat(ui.hubGroups(bob, GroupType.CHESTLINK, "").groups()).isEmpty();
     }
 }
