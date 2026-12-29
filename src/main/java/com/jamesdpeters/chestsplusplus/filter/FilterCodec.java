@@ -1,6 +1,7 @@
 package com.jamesdpeters.chestsplusplus.filter;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import org.bukkit.NamespacedKey;
@@ -54,7 +55,7 @@ public final class FilterCodec {
                 // corrupt or unknown entry: skip it rather than losing the rest
             }
         }
-        return filters;
+        return Collections.unmodifiableList(filters);
     }
 
     /** Writes the filters; an empty list removes the keys entirely. */

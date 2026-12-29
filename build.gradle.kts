@@ -27,7 +27,7 @@ java {
 }
 
 // Libraries Paper downloads at startup (ChestsPlusPlusLoader reads paper-libraries.txt) instead of us shading them.
-val paperLibrary: Configuration by configurations.creating
+val paperLibrary = configurations.create("paperLibrary")
 configurations.compileOnly { extendsFrom(paperLibrary) }
 configurations.testImplementation { extendsFrom(paperLibrary) }
 
@@ -40,8 +40,7 @@ dependencies {
     annotationProcessor(libs.lombok)
     implementation(libs.bstats.bukkit)
 
-    // Tests compile and run against paper-api 26.2 + mockbukkit-v26.2 until mockbukkit-v26.3 exists.
-    testImplementation(libs.paper.api.test)
+    testImplementation(libs.paper.api)
     testImplementation(libs.mockbukkit)
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)

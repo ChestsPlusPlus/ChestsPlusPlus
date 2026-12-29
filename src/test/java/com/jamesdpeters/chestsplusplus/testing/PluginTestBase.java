@@ -101,14 +101,4 @@ public abstract class PluginTestBase {
         net.kyori.adventure.text.Component message = player.nextComponentMessage();
         return message == null ? null : net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(message);
     }
-
-    /** For {@code @EnabledIf}: true when the test runtime has the 26.3 API (i.e. once mockbukkit-v26.3 is in use). */
-    public static boolean api263Present() {
-        try {
-            Class.forName("org.bukkit.inventory.BrewingRecipe", false, PluginTestBase.class.getClassLoader());
-            return true;
-        } catch (ClassNotFoundException e) {
-            return false;
-        }
-    }
 }

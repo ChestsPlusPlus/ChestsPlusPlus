@@ -167,6 +167,42 @@ class GolemBridgeIntegrationTest extends PluginTestBase {
     }
 
     @Test
+    void synchronousOpenWaitsForTheNamedGolemsInteractionState() {
+        Block chest = place(Material.COPPER_CHEST, 0);
+        ChestLinkGroup group = link(chest, "src");
+        group.inventory().addItem(new ItemStack(Material.COBBLESTONE, 3));
+        CopperGolem opener = golemBeside(chest, CopperGolem.State.IDLE, ItemStack.empty());
+        CopperGolem neighbour = golemBeside(chest, CopperGolem.State.GETTING_NO_ITEM, ItemStack.empty());
+        assertThat(validate(neighbour, chest)).isTrue();
+        assertThat(validate(opener, chest)).isTrue();
+
+        server.getPluginManager().callEvent(new GenericGameEvent(GameEvent.CONTAINER_OPEN, chest.getLocation(), opener, 16, false));
+        opener.setGolemState(CopperGolem.State.GETTING_NO_ITEM);
+        server.getScheduler().performOneTick();
+
+        assertThat(opener.getEquipment().getItemInMainHand()).isEqualTo(new ItemStack(Material.COBBLESTONE, 3));
+        assertThat(neighbour.getEquipment().getItemInMainHand().isEmpty()).isTrue();
+        assertThat(group.inventory().isEmpty()).isTrue();
+    }
+
+    @Test
+    void changingTargetsBeforeTheNextTickPreventsTransfer() {
+        Block chest = place(Material.COPPER_CHEST, 0);
+        ChestLinkGroup group = link(chest, "src");
+        group.inventory().addItem(new ItemStack(Material.DIAMOND, 3));
+        CopperGolem opener = golemBeside(chest, CopperGolem.State.IDLE, ItemStack.empty());
+        assertThat(validate(opener, chest)).isTrue();
+
+        server.getPluginManager().callEvent(new GenericGameEvent(GameEvent.CONTAINER_OPEN, chest.getLocation(), opener, 16, false));
+        assertThat(validate(opener, place(Material.COPPER_CHEST, 1))).isTrue();
+        opener.setGolemState(CopperGolem.State.GETTING_NO_ITEM);
+        server.getScheduler().performOneTick();
+
+        assertThat(opener.getEquipment().getItemInMainHand().isEmpty()).isTrue();
+        assertThat(group.inventory().contains(Material.DIAMOND, 3)).isTrue();
+    }
+
+    @Test
     void openingALinkedChestTakesTheGolemsLoad() {
         Block chest = place(Material.CHEST, 0);
         ChestLinkGroup group = link(chest, "dst");
