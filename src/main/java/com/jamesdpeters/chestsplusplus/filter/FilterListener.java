@@ -14,6 +14,7 @@ import com.jamesdpeters.chestsplusplus.message.Message;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.bukkit.Material;
+import org.bukkit.Tag;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.Hopper;
@@ -92,7 +93,7 @@ public final class FilterListener implements Listener {
         @Nullable ItemStack[] contents = PaperApi.contents(source);
         for (int slot = 0; slot < contents.length; slot++) {
             ItemStack item = contents[slot];
-            if (!Items.present(item) || !filter.accepts(item)) continue;
+            if (!Items.present(item) || !canExtract(source, slot, item) || !filter.accepts(item)) continue;
             ItemStack moving = item.asQuantity(Math.min(amount, item.getAmount()));
             if (!SyntheticMoveEvent.allows(source, moving, destination)) {
                 filter.allowManualMoveAt(now + STALL_COOLDOWN_TICKS);
@@ -109,6 +110,15 @@ public final class FilterListener implements Listener {
             changes.changed(destination);
             return;
         }
+    }
+
+    /** Stall avoidance must obey the slots and items vanilla hoppers can take from a machine's bottom face. */
+    private static boolean canExtract(Inventory source, int slot, ItemStack item) {
+        return switch (source.getType()) {
+            case FURNACE, BLAST_FURNACE, SMOKER -> slot == 2 || (slot == 1 && Tag.ITEMS_FURNACE_FUEL_BOTTOM_TAKEABLE.isTagged(item.getType()));
+            case BREWING -> slot < 3 || (slot == 3 && item.getType() == Material.GLASS_BOTTLE);
+            default -> true;
+        };
     }
 
     /** At MONITOR, like {@link LinkService#claimNodeClick}: the DENY cancels the event, so every protection plugin must have passed it first. */
