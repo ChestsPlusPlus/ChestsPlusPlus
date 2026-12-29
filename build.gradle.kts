@@ -27,7 +27,7 @@ java {
 }
 
 // Libraries Paper downloads at startup (ChestsPlusPlusLoader reads paper-libraries.txt) instead of us shading them.
-val paperLibrary: Configuration by configurations.creating
+val paperLibrary = configurations.create("paperLibrary")
 configurations.compileOnly { extendsFrom(paperLibrary) }
 configurations.testImplementation { extendsFrom(paperLibrary) }
 
