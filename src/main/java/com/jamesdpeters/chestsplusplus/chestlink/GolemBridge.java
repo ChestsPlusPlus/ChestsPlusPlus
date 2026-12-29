@@ -60,7 +60,7 @@ public final class GolemBridge implements Listener {
     }
 
     /**
-     * Records each golem's chosen target, since the open callback doesn't say which golem opened the block. A golem only validates a
+     * Records each golem's chosen target, since older Paper builds omit the opener. A golem only validates a
      * block nearer than its best so far, so its last allowed block is the one it heads for. Same hot path as {@link #onValidate}.
      */
     @EventHandler(priority = EventPriority.MONITOR)
@@ -78,8 +78,8 @@ public final class GolemBridge implements Listener {
     }
 
     /**
-     * Chests delay their open and close callbacks, so these arrive without the golem, in the tick it starts or finishes interacting.
-     * This fires for every game event, footsteps included, so the type checks come first.
+     * Paper 26.3 build 195 made opening synchronous: the golem is known but sets its interaction state after the event.
+     * Earlier builds send a delayed event without the opener, by which time the state is already set.
      */
     @EventHandler
     void onGameEvent(GenericGameEvent event) {
@@ -90,10 +90,17 @@ public final class GolemBridge implements Listener {
         if (!(services.groupAt(block) instanceof ChestLinkGroup group) || !enabled()) return;
         if (!open) {
             chestLinks.absorbPhysicalContents(group, block);
-            return;
+        } else if (event.getEntity() instanceof CopperGolem golem) {
+            if (block.equals(targets.get(golem))) services.mainThread().nextTick(() -> {
+                if (golem.isValid() && enabled() && services.groupAt(block) == group && targets.remove(golem, block)) transfer(group, golem);
+            });
+        } else if (event.getEntity() == null) {
+            CopperGolem golem = interactingGolem(block);
+            if (golem != null) transfer(group, golem);
         }
-        CopperGolem golem = interactingGolem(block);
-        if (golem == null) return;
+    }
+
+    private void transfer(ChestLinkGroup group, CopperGolem golem) {
         switch (golem.getGolemState()) {
             case GETTING_NO_ITEM -> handOut(group, golem.getEquipment());
             case DROPPING_ITEM, DROPPING_NO_ITEM -> takeIn(group, golem.getEquipment());
