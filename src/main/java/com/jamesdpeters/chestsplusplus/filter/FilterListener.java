@@ -1,22 +1,16 @@
 package com.jamesdpeters.chestsplusplus.filter;
 
 import com.jamesdpeters.chestsplusplus.Permissions;
-import com.jamesdpeters.chestsplusplus.chestlink.ChestLinkHolder;
-import com.jamesdpeters.chestsplusplus.chestlink.ChestLinkService;
-import com.jamesdpeters.chestsplusplus.core.Holders;
-import com.jamesdpeters.chestsplusplus.core.InventoryChanges;
 import com.jamesdpeters.chestsplusplus.core.Items;
-import com.jamesdpeters.chestsplusplus.core.PaperApi;
 import com.jamesdpeters.chestsplusplus.core.Services;
 import com.jamesdpeters.chestsplusplus.link.ProtectionCheck;
 import com.jamesdpeters.chestsplusplus.link.SyntheticMoveEvent;
 import com.jamesdpeters.chestsplusplus.message.Message;
-import java.util.Map;
+import io.papermc.paper.event.inventory.PrepareHopperTransferEvent;
 import lombok.RequiredArgsConstructor;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
-import org.bukkit.block.Hopper;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
@@ -28,7 +22,6 @@ import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.event.inventory.InventoryPickupItemEvent;
-import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.event.world.ChunkUnloadEvent;
@@ -41,74 +34,35 @@ import org.jspecify.annotations.Nullable;
 @RequiredArgsConstructor
 public final class FilterListener implements Listener {
 
-    /** Minimum ticks between manual stall-avoidance moves per hopper (vanilla hopper cooldown). */
-    static final int STALL_COOLDOWN_TICKS = 8;
-
     private final Services services;
     private final FilterService filters;
-    private final FilterIndex index;
     private final ProtectionCheck protection;
-    private final ChestLinkService chestLinks;
-    private final InventoryChanges changes;
 
-    private boolean enabled() {
-        return services.settings().features().hopperFilters();
+    /** Leave slot order, sided extraction rules and the move itself to Paper. */
+    @EventHandler(priority = EventPriority.HIGH)
+    void onPrepareTransfer(PrepareHopperTransferEvent event) {
+        CompiledFilter filter = filters.forHopper(event.getDestination());
+        if (filter == null) return;
+        Inventory source = event.getSource();
+        for (int slot = 0, size = source.getSize(); slot < size; slot++) {
+            if (!event.isSlotAllowed(slot)) continue;
+            ItemStack item = source.getItem(slot);
+            if (Items.present(item) && !filter.accepts(item)) event.setSlotAllowed(slot, false);
+        }
     }
 
-    /**
-     * Hot path: one type check, one holder lookup, one hash lookup. A synthetic move gets the filter's answer but no stall avoidance, as
-     * nothing is moving; a relayed one is skipped, since the real move it repeats is judged here too.
-     */
+    /** Also covers droppers and AutoCraft output checks. A relayed lock check repeats a move we already judge. */
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     void onMove(InventoryMoveItemEvent event) {
-        Inventory destination = event.getDestination();
-        if (destination.getType() != InventoryType.HOPPER || !enabled()) return;
         if (event instanceof SyntheticMoveEvent synthetic && synthetic.relayed()) return;
-        // Hopper blocks only (minecart hoppers have an entity holder).
-        if (!(Holders.of(destination) instanceof Hopper hopper)) return;
-        CompiledFilter filter = index.get(hopper.getWorld().getUID(), hopper.getX(), hopper.getY(), hopper.getZ());
-        if (filter == null || filter.accepts(event.getItem())) return;
-        event.setCancelled(true);
-        if (!(event instanceof SyntheticMoveEvent)) avoidStall(event.getSource(), destination, filter, event.getItem().getAmount());
+        CompiledFilter filter = filters.forHopper(event.getDestination());
+        if (filter != null && !filter.accepts(event.getItem())) event.setCancelled(true);
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     void onPickup(InventoryPickupItemEvent event) {
-        Inventory inventory = event.getInventory();
-        if (inventory.getType() != InventoryType.HOPPER || !enabled()) return;
-        if (!(Holders.of(inventory) instanceof Hopper hopper)) return;
-        CompiledFilter filter = index.get(hopper.getWorld().getUID(), hopper.getX(), hopper.getY(), hopper.getZ());
+        CompiledFilter filter = filters.forHopper(event.getInventory());
         if (filter != null && !filter.accepts(event.getItem().getItemStack())) event.setCancelled(true);
-    }
-
-    /**
-     * A hopper still stalls when the first slot of its source is rejected. Move the first acceptable stack instead, once per hopper
-     * cooldown, with a single slot scan. Other plugins only saw the rejected item, so they are asked about this one first; a refusal
-     * waits out the cooldown.
-     */
-    private void avoidStall(Inventory source, Inventory destination, CompiledFilter filter, int amount) {
-        int now = services.plugin().getServer().getCurrentTick();
-        if (!filter.manualMoveAllowed(now)) return;
-        @Nullable ItemStack[] contents = PaperApi.contents(source);
-        for (int slot = 0; slot < contents.length; slot++) {
-            ItemStack item = contents[slot];
-            if (!Items.present(item) || !filter.accepts(item)) continue;
-            ItemStack moving = item.asQuantity(Math.min(amount, item.getAmount()));
-            if (!SyntheticMoveEvent.allows(source, moving, destination)) {
-                filter.allowManualMoveAt(now + STALL_COOLDOWN_TICKS);
-                return;
-            }
-            Map<Integer, ItemStack> leftover = destination.addItem(moving.clone());
-            int moved = moving.getAmount() - leftover.values().stream().mapToInt(ItemStack::getAmount).sum();
-            if (moved <= 0) continue;
-            item.setAmount(item.getAmount() - moved);
-            source.setItem(slot, item.isEmpty() ? null : item);
-            filter.allowManualMoveAt(now + STALL_COOLDOWN_TICKS);
-            if (Holders.of(source) instanceof ChestLinkHolder holder) chestLinks.changed(holder.group());
-            else changes.changed(source);
-            changes.changed(destination);
-            return;
-        }
     }
 
     /** At MONITOR, like {@link LinkService#claimNodeClick}: the DENY cancels the event, so every protection plugin must have passed it first. */
@@ -118,7 +72,7 @@ public final class FilterListener implements Listener {
         Block block = event.getClickedBlock();
         Player player = event.getPlayer();
         if (block == null || block.getType() != Material.HOPPER || !player.isSneaking()) return;
-        if (!player.getInventory().getItemInMainHand().isEmpty() || !enabled()) return;
+        if (!player.getInventory().getItemInMainHand().isEmpty() || !filters.enabled()) return;
         if (event.useInteractedBlock() == Event.Result.DENY) return;
         event.setUseInteractedBlock(Event.Result.DENY);
         event.setUseItemInHand(Event.Result.DENY);
@@ -139,7 +93,7 @@ public final class FilterListener implements Listener {
      * @param protectionChecked true only for a real right-click on {@code hopper} that no plugin denied
      */
     private @Nullable Message editRefusal(Player player, Block hopper, boolean protectionChecked) {
-        if (!enabled()) return Message.ERROR_FEATURE_DISABLED;
+        if (!filters.enabled()) return Message.ERROR_FEATURE_DISABLED;
         if (!player.hasPermission(Permissions.FILTER)) return Message.ERROR_NO_PERMISSION;
         if (services.settings().isBlacklisted(hopper.getWorld().getName())) return Message.ERROR_WORLD_BLACKLISTED;
         if (!protectionChecked && !protection.passes(player, hopper, BlockFace.UP)) return Message.ERROR_PROTECTED;

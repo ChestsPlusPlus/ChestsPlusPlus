@@ -764,7 +764,7 @@ class AutoCraftIntegrationTest extends PluginTestBase {
             input.addItem(ItemStack.of(Material.COAL, 2), ItemStack.of(Material.STICK, 2));
             Block below = table.getRelative(BlockFace.DOWN);
             Inventory output = container(below, Material.HOPPER);
-            // The filter would refuse coal and stall-avoid if it treated the check as a real move of an ingredient.
+            // The filter accepts the crafted torches but refuses both ingredients.
             filter(below, Mode.ALLOW);
             Lock lock = lock(server.createInventory(null, 9));
 

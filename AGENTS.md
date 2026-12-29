@@ -120,7 +120,8 @@ comments, no repeated logic.
   live mirrors and items are serialised on the I/O thread.
 - Model listeners run synchronously on the main thread. Loading must not fire them, or startup rewrites the database: a store's
   `load` replaces state silently, and `GroupRegistry.add` is silent, as is anything done to a group before it is added.
-- Hot paths run every tick per hopper, so keep them to a few hash lookups with no allocation. These are
-  `HopperBridge.onSearch` and `FilterListener.onMove`, plus `GolemBridge.onValidate` and `onValidated` (several times per tick per
+- Hot paths can run every tick per hopper. Keep `HopperBridge.onSearch`, `FilterListener.onPrepareTransfer` and
+  `FilterListener.onMove` to a few lookups with no allocation for unfiltered hoppers. Only scan source slots for a filtered
+  destination. The same lookup budget applies to `GolemBridge.onValidate` and `onValidated` (several times per tick per
   searching golem) and `GolemBridge.onGameEvent` (every game event, footsteps included). Their lookups, `NodeIndex.at` / `get` and
   `FilterIndex.get`, are each a `BlockMap.get`.

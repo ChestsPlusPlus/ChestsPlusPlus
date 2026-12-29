@@ -4,8 +4,8 @@
 
 Paper plugin that enhances chests and hoppers, with ChestLinks, Auto-Crafting and Hopper filters.
 
-> **This is the `v3` branch: a ground-up rewrite for Paper 26.x and Java 25.** v3 is a new major version and is
-> able to import v2 data and configuration once. Commands and permissions change in v3. The current stable plugin (v2)
+> **The `v3` rewrite requires the latest stable build of Paper 26.3 and Java 25.** v3 can import v2 data and
+> configuration once. Commands and permissions change in v3. The current stable plugin (v2)
 > lives on the [`2.x`](../../tree/2.x) branch.
 
 ## Features
@@ -72,8 +72,10 @@ copy keys from the bundled `messages.yml` into `plugins/ChestsPlusPlus/messages.
 `plugins/ChestsPlusPlus/data.db` (SQLite).
 
 Notes:
-- Hopper filters rely on Paper's inventory move event. If a world sets `hopper.disable-move-event: true`, the plugin
-  logs a warning and filters don't apply there (ChestLink hoppers still work).
+- Filtered hoppers skip rejected items on both pushes and pulls. Paper handles transfer timing and which slots
+  a hopper can pull from in a furnace or brewing stand.
+- Setting `hopper.disable-move-event: true` in a world disables filtering of hopper transfers. The plugin logs a warning
+  and ChestLink hoppers still work.
 - Hopper minecarts don't interact with ChestLinks, and comparators read the (empty) physical chest.
 
 ## Building and testing

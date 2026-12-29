@@ -2,6 +2,7 @@ package com.jamesdpeters.chestsplusplus.filter;
 
 import com.jamesdpeters.chestsplusplus.config.Settings;
 import com.jamesdpeters.chestsplusplus.core.BlockPos;
+import com.jamesdpeters.chestsplusplus.core.Holders;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
@@ -14,7 +15,10 @@ import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Hopper;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.event.inventory.InventoryType;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.plugin.Plugin;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Hopper filters at runtime: reads and writes them in the hopper's PDC, and keeps the {@link FilterIndex} and {@link FilterDisplays} in
@@ -39,6 +43,14 @@ public final class FilterService {
         this.settings = settings;
         this.index = index;
         this.displays = displays;
+    }
+
+    /** Only hopper blocks carry filters. Hopper minecarts have an entity holder. */
+    @Nullable
+    CompiledFilter forHopper(Inventory inventory) {
+        if (inventory.getType() != InventoryType.HOPPER || !enabled()) return null;
+        if (!(Holders.of(inventory) instanceof Hopper hopper)) return null;
+        return index.get(hopper.getWorld().getUID(), hopper.getX(), hopper.getY(), hopper.getZ());
     }
 
     /** The stored filters of a hopper (reads its PDC; for the editor). */
@@ -96,7 +108,7 @@ public final class FilterService {
         scanned = false;
     }
 
-    private boolean enabled() {
+    boolean enabled() {
         return settings.get().features().hopperFilters();
     }
 
@@ -111,7 +123,7 @@ public final class FilterService {
     }
 
     /**
-     * With Paper's {@code hopper.disable-move-event: true} no InventoryMoveItemEvent fires, so filters can't work.
+     * Paper's {@code hopper.disable-move-event: true} disables both hopper transfer events.
      * Reads the Paper world config files and returns the affected world names.
      */
     public static List<String> worldsWithMoveEventDisabled(File serverRoot, List<World> worlds) {

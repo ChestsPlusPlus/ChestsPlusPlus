@@ -10,11 +10,11 @@ import com.jamesdpeters.chestsplusplus.model.ChestLinkGroup;
 import com.jamesdpeters.chestsplusplus.model.GroupType;
 import com.jamesdpeters.chestsplusplus.testing.PluginTestBase;
 import com.jamesdpeters.chestsplusplus.testing.WallSigns;
+import io.papermc.paper.event.inventory.PrepareHopperTransferEvent;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Predicate;
 import net.kyori.adventure.text.Component;
 import org.bukkit.ExplosionResult;
 import org.bukkit.Material;
@@ -32,6 +32,7 @@ import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.event.inventory.InventoryPickupItemEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.Inventory;
@@ -138,31 +139,6 @@ class FilterIntegrationTest extends PluginTestBase {
         assertThat(filters.displays().displayCount()).isEqualTo(8);
     }
 
-    @Test
-    void rejectedItemsAreCancelledAndTheNextAcceptableOneMoves() {
-        Block hopper = hopperAt(0);
-        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
-        Block chest = world.getBlockAt(0, 65, 0);
-        chest.setType(Material.CHEST);
-        Inventory source = inventoryOf(chest);
-        source.setItem(0, ItemStack.of(Material.DIRT, 5));
-        source.setItem(1, ItemStack.of(Material.STONE, 5));
-
-        Inventory destination = inventoryOf(hopper);
-        InventoryMoveItemEvent event = new InventoryMoveItemEvent(source, ItemStack.of(Material.DIRT), destination, false);
-        server.getPluginManager().callEvent(event);
-
-        assertThat(event.isCancelled()).isTrue();
-        // Stall avoidance moved one stone instead.
-        assertThat(destination.contains(Material.STONE, 1)).isTrue();
-        assertThat(source.getItem(1).getAmount()).isEqualTo(4);
-        assertThat(source.getItem(0).getAmount()).isEqualTo(5);
-
-        InventoryMoveItemEvent accepted = new InventoryMoveItemEvent(source, ItemStack.of(Material.STONE), destination, false);
-        server.getPluginManager().callEvent(accepted);
-        assertThat(accepted.isCancelled()).isFalse();
-    }
-
     private Inventory chestOfDirtAndStone() {
         Block chest = world.getBlockAt(0, 65, 0);
         chest.setType(Material.CHEST);
@@ -172,50 +148,89 @@ class FilterIntegrationTest extends PluginTestBase {
         return source;
     }
 
-    private void offerDirt(Inventory source, Block hopper) {
-        server.getPluginManager().callEvent(new InventoryMoveItemEvent(source, ItemStack.of(Material.DIRT), inventoryOf(hopper), false));
-    }
-
-    @Test
-    void stallAvoidanceReportsBothInventoriesItChanged() {
+    private Inventory stoneHopper() {
         Block hopper = hopperAt(0);
         filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
-        Inventory source = chestOfDirtAndStone();
-        Inventory into = inventoryOf(hopper);
-        List<Inventory> changed = new ArrayList<>();
-        FilterListener listener = new FilterListener(services(), filters, filters.index(), features().protection(),
-                features().chestLinks(), changed::add);
-
-        listener.onMove(new InventoryMoveItemEvent(source, ItemStack.of(Material.DIRT), into, false));
-
-        assertThat(into.contains(Material.STONE, 1)).isTrue();
-        assertThat(changed).containsExactly(source, into);
+        return inventoryOf(hopper);
     }
 
     @Test
-    void stallCooldownWorksAcrossTickCounterOverflow() {
-        CompiledFilter filter = new CompiledFilter(List.of(), grouping);
-        int start = Integer.MAX_VALUE - 3;
-        assertThat(filter.manualMoveAllowed(start)).isTrue();
-        filter.allowManualMoveAt(start + FilterListener.STALL_COOLDOWN_TICKS);
-        assertThat(filter.manualMoveAllowed(start)).isFalse();
-        assertThat(filter.manualMoveAllowed(start + FilterListener.STALL_COOLDOWN_TICKS - 1)).isFalse();
-        assertThat(filter.manualMoveAllowed(start + FilterListener.STALL_COOLDOWN_TICKS)).isTrue();
+    void aPullSkipsRejectedSlotsWithoutMovingAnythingOrOverridingOtherPlugins() {
+        Inventory source = chestOfDirtAndStone();
+        source.setItem(3, ItemStack.of(Material.STONE));
+        source.setItem(4, ItemStack.of(Material.GRAVEL));
+        Inventory destination = stoneHopper();
+        PrepareHopperTransferEvent event = new PrepareHopperTransferEvent(source, destination, false);
+        event.setSlotAllowed(3, false);
+
+        server.getPluginManager().callEvent(event);
+
+        assertThat(event.isSlotAllowed(0)).isFalse();
+        assertThat(event.isSlotAllowed(1)).isTrue();
+        assertThat(event.isSlotAllowed(2)).isTrue();
+        assertThat(event.isSlotAllowed(3)).isFalse();
+        assertThat(event.isSlotAllowed(4)).isFalse();
+        assertThat(source.getItem(0)).isEqualTo(ItemStack.of(Material.DIRT, 5));
+        assertThat(source.getItem(1)).isEqualTo(ItemStack.of(Material.STONE, 5));
+        assertThat(destination.isEmpty()).isTrue();
     }
 
     @Test
-    void stallAvoidanceMovesOneStackPerHopperCooldown() {
-        Block hopper = hopperAt(0);
-        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
+    void aPushUsesOnlyTheReceivingHoppersFilter() {
+        Block sender = hopperAt(1);
+        filters.write(sender, List.of(filter(Material.DIRT, Mode.ALLOW, Match.TYPE)));
+        Inventory source = inventoryOf(sender);
+        source.setItem(0, ItemStack.of(Material.DIRT));
+        source.setItem(1, ItemStack.of(Material.STONE));
+        PrepareHopperTransferEvent event = new PrepareHopperTransferEvent(source, stoneHopper(), true);
+
+        server.getPluginManager().callEvent(event);
+
+        assertThat(event.isSlotAllowed(0)).isFalse();
+        assertThat(event.isSlotAllowed(1)).isTrue();
+    }
+
+    @Test
+    void unfilteredAndDisabledHoppersLeaveAllSlotsAvailable() throws IOException {
         Inventory source = chestOfDirtAndStone();
+        PrepareHopperTransferEvent unfiltered = new PrepareHopperTransferEvent(source, inventoryOf(hopperAt(1)), false);
+        server.getPluginManager().callEvent(unfiltered);
+        assertThat(unfiltered.isSlotAllowed(0)).isTrue();
 
-        offerDirt(source, hopper);
-        offerDirt(source, hopper);
-        assertThat(source.getItem(1).getAmount()).isEqualTo(4);
+        Inventory destination = stoneHopper();
+        setHopperFilters(false);
+        PrepareHopperTransferEvent disabled = new PrepareHopperTransferEvent(source, destination, false);
+        server.getPluginManager().callEvent(disabled);
+        assertThat(disabled.isSlotAllowed(0)).isTrue();
+    }
 
-        server.getScheduler().performTicks(FilterListener.STALL_COOLDOWN_TICKS);
-        offerDirt(source, hopper);
-        assertThat(source.getItem(1).getAmount()).isEqualTo(3);
+    @Test
+    void movesWithoutPreparationAreCheckedWithoutTransferringAnAlternative() {
+        Inventory source = chestOfDirtAndStone();
+        Inventory destination = stoneHopper();
+        InventoryMoveItemEvent rejected = new InventoryMoveItemEvent(source, ItemStack.of(Material.DIRT), destination, false);
+        InventoryMoveItemEvent accepted = new InventoryMoveItemEvent(source, ItemStack.of(Material.STONE), destination, false);
+
+        server.getPluginManager().callEvent(rejected);
+        server.getPluginManager().callEvent(accepted);
+
+        assertThat(rejected.isCancelled()).isTrue();
+        assertThat(accepted.isCancelled()).isFalse();
+        assertThat(destination.isEmpty()).isTrue();
+        assertThat(source.getItem(1)).isEqualTo(ItemStack.of(Material.STONE, 5));
+    }
+
+    @Test
+    void looseItemsStillNeedToPassTheFilter() {
+        Inventory hopper = stoneHopper();
+        InventoryPickupItemEvent rejected = new InventoryPickupItemEvent(hopper, world.dropItem(hopper.getLocation(), ItemStack.of(Material.DIRT)));
+        InventoryPickupItemEvent accepted = new InventoryPickupItemEvent(hopper, world.dropItem(hopper.getLocation(), ItemStack.of(Material.STONE)));
+
+        server.getPluginManager().callEvent(rejected);
+        server.getPluginManager().callEvent(accepted);
+
+        assertThat(rejected.isCancelled()).isTrue();
+        assertThat(accepted.isCancelled()).isFalse();
     }
 
     @Test
@@ -230,79 +245,34 @@ class FilterIntegrationTest extends PluginTestBase {
         assertThat(filters.displays().displayCount()).isZero();
     }
 
-    /** Another plugin refusing hopper moves of {@code refused}, at {@code priority}. */
-    private void refuse(EventPriority priority, Predicate<InventoryMoveItemEvent> refused) {
-        server.getPluginManager().registerEvent(InventoryMoveItemEvent.class, new Listener() {}, priority, (listener, event) -> {
-            if (event instanceof InventoryMoveItemEvent move && refused.test(move)) move.setCancelled(true);
-        }, plugin);
-    }
-
     @Test
-    void stallAvoidanceAsksOtherPluginsAboutTheItemItMoves() {
-        Block hopper = hopperAt(0);
-        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
-        Block chest = world.getBlockAt(0, 65, 0);
-        chest.setType(Material.CHEST);
-        Inventory source = inventoryOf(chest);
-        source.setItem(0, ItemStack.of(Material.DIRT, 5));
-        source.setItem(1, ItemStack.of(Material.STONE, 5));
-        refuse(EventPriority.NORMAL, move -> move.getItem().getType() == Material.STONE);
-
-        server.getPluginManager().callEvent(new InventoryMoveItemEvent(source, ItemStack.of(Material.DIRT), inventoryOf(hopper), false));
-
-        assertThat(inventoryOf(hopper).isEmpty()).isTrue();
-        assertThat(source.getItem(1).getAmount()).isEqualTo(5);
-    }
-
-    @Test
-    void stallAvoidanceMovesNothingOutOfAChestLockedByALatePlugin() {
-        Block hopper = hopperAt(0);
-        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
-        Block chest = world.getBlockAt(0, 65, 0);
-        chest.setType(Material.CHEST);
-        Inventory source = inventoryOf(chest);
-        source.setItem(0, ItemStack.of(Material.DIRT, 5));
-        source.setItem(1, ItemStack.of(Material.STONE, 5));
-        refuse(EventPriority.HIGHEST, move -> move.getSource().equals(source));
-
-        server.getPluginManager().callEvent(new InventoryMoveItemEvent(source, ItemStack.of(Material.DIRT), inventoryOf(hopper), false));
-
-        assertThat(inventoryOf(hopper).isEmpty()).isTrue();
-        assertThat(source.getItem(1).getAmount()).isEqualTo(5);
-    }
-
-    @Test
-    void aSyntheticMoveGetsTheFiltersAnswerAndMovesNothing() {
-        Block hopper = hopperAt(0);
-        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
+    void syntheticMovesCheckTheFilterUnlessTheyRelayARealMove() {
+        Inventory destination = stoneHopper();
         Inventory source = chestOfDirtAndStone();
 
-        assertThat(SyntheticMoveEvent.allows(source, ItemStack.of(Material.DIRT), inventoryOf(hopper))).isFalse();
-        assertThat(SyntheticMoveEvent.allows(source, ItemStack.of(Material.STONE), inventoryOf(hopper))).isTrue();
-        assertThat(inventoryOf(hopper).isEmpty()).isTrue();
+        assertThat(SyntheticMoveEvent.allows(source, ItemStack.of(Material.DIRT), destination)).isFalse();
+        assertThat(SyntheticMoveEvent.allows(source, ItemStack.of(Material.STONE), destination)).isTrue();
+        assertThat(SyntheticMoveEvent.allowsRelayed(source, ItemStack.of(Material.DIRT), destination)).isTrue();
+        assertThat(destination.isEmpty()).isTrue();
         assertThat(source.getItem(1).getAmount()).isEqualTo(5);
     }
 
     @Test
-    void stallAvoidanceStillMovesOutOfALinkedChest() {
-        Block hopper = hopperAt(3);
-        filters.write(hopper, List.of(filter(Material.STONE, Mode.ALLOW, Match.TYPE)));
-        Inventory into = inventoryOf(hopper);
-        // The relayed lock check asks about the linked chest the hopper pulls from, which is wherever the hopper's inventory says it is.
-        Block chest = into.getLocation().getBlock().getRelative(BlockFace.UP);
+    void aPullFromAChestLinkChecksAllFiftyFourSlots() {
+        Inventory destination = stoneHopper();
+        Block chest = world.getBlockAt(0, 65, 0);
         chest.setType(Material.CHEST);
         PlayerMock alice = server.addPlayer("Alice");
         WallSigns.write(alice, chest, "[ChestLink]", "mats");
         Inventory group = ((ChestLinkGroup) services().groups().find(GroupType.CHESTLINK, alice.getUniqueId(), "mats")).inventory();
-        group.setItem(0, ItemStack.of(Material.DIRT, 5));
-        group.setItem(1, ItemStack.of(Material.STONE, 5));
+        group.setItem(52, ItemStack.of(Material.STONE));
+        group.setItem(53, ItemStack.of(Material.DIRT));
 
-        InventoryMoveItemEvent event = new InventoryMoveItemEvent(group, ItemStack.of(Material.DIRT), into, false);
+        PrepareHopperTransferEvent event = new PrepareHopperTransferEvent(group, destination, false);
         server.getPluginManager().callEvent(event);
 
-        assertThat(event.isCancelled()).isTrue();
-        assertThat(into.contains(Material.STONE, 1)).isTrue();
-        assertThat(group.getItem(1).getAmount()).isEqualTo(4);
+        assertThat(event.isSlotAllowed(52)).isTrue();
+        assertThat(event.isSlotAllowed(53)).isFalse();
     }
 
     @Test

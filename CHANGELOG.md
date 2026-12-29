@@ -2,8 +2,8 @@
 
 ## 3.0.0 (unreleased)
 
-A ground-up rewrite for **Paper 26.x** (Java 25). v2 data and config are imported on the first start; commands, permissions and
-language files start fresh.
+A ground-up rewrite requiring the **latest stable build of Paper 26.3** and Java 25. v2 data and config are imported on the
+first start. Commands, permissions and language files start fresh.
 
 ### New
 - **v2 import:** on its first start v3 imports v2's `data/storage.yml` (ChestLinks with their items, AutoCrafters, members,
@@ -25,6 +25,8 @@ language files start fresh.
 ### Changed
 - ChestLink hoppers are now vanilla transfers (`HopperInventorySearchEvent`), so speed and hopper settings match a
   normal chest. There are no per-group tasks.
+- Filtered hoppers use Paper's `PrepareHopperTransferEvent` to skip rejected slots on pushes and pulls. Paper handles
+  transfer timing and decides which items can leave furnaces, smokers, blast furnaces and brewing stands.
 - Data is stored incrementally in SQLite (`data.db`), with crash-safe write-behind saving.
 - `config.yml` gains settings added by later versions on start-up and `/cpp reload`, with their defaults and comments. The
   file is rewritten each time, so comments you add yourself are not kept.
